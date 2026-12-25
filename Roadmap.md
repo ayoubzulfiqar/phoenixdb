@@ -154,3 +154,28 @@ these figures as provisional acceptance targets and report measured results sepa
 - [ ] Publish the feature only after repeatable benchmark results, native and
   Dart tests, and recovery tests pass on the supported paths. Keep it opt-in
   until production workloads demonstrate stable recall and resource use.
+
+## Engine backlog
+
+The ABI 5 audit highlighted the following design work. Reassess each item
+against current workloads before scheduling it.
+
+- [ ] Measure lock contention during commits and checkpoints. If it limits a
+  target workload, design finer-grained locking with explicit lock ordering and
+  tests for snapshot consistency, deadlocks, and recovery.
+- [ ] Design encrypted storage before integrating the existing encryption
+  helpers. Define coverage for database files, WAL, journals, vectors,
+  snapshots, and backups, including key management and recovery behavior.
+- [ ] Decide whether to integrate RBAC and audit logging at the native boundary
+  or keep them as standalone Rust modules. Specify the enforcement points and
+  compatibility requirements before changing behavior.
+- [ ] Benchmark the standalone LSM against the B+Tree on write-heavy workloads.
+  Use the results to decide whether storage-engine integration is warranted.
+- [ ] Measure metadata-filtered pagination and investigate an index-ordered
+  walk where materializing the matching IDs dominates page latency.
+- [ ] Make collection limits and approximate-search budgets discoverable to
+  Dart callers. Document how the graph beam cap, candidate budget, and exact
+  fallback interact.
+- [ ] Revisit vector quantization when device profiling identifies memory
+  capacity or bandwidth as a bottleneck. Compare index size, recall, and the
+  cost of keeping full-precision vectors for exact rescoring.
