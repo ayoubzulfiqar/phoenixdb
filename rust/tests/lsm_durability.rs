@@ -532,3 +532,23 @@ fn invalid_level_configs_are_rejected() {
         assert!(LsmEngine::open(dir.path(), options).is_err());
     }
 }
+
+#[test]
+fn directory_is_owned_by_one_engine_until_close() {
+    let dir = tempfile::tempdir().unwrap();
+    let options = LsmOptions::default();
+    let mut owner = LsmEngine::open(dir.path(), options).unwrap();
+    assert!(matches!(
+        LsmEngine::open(dir.path(), options),
+        Err(phoenixdb::Error::Busy(_))
+    ));
+    owner.put(b"key".to_vec(), b"saved".to_vec(), 1).unwrap();
+    owner.rotate();
+    owner.flush_all().unwrap();
+    drop(owner);
+    let reopened = LsmEngine::open(dir.path(), options).unwrap();
+    assert_eq!(
+        reopened.get(b"key", 1).unwrap(),
+        Some(Some(b"saved".to_vec()))
+    );
+}

@@ -38,6 +38,7 @@ use crate::lsm::manifest::{
 use crate::lsm::memtable::{InternalKey, Lookup, MemTable, ValueSlot};
 use crate::lsm::sstable::{SSTable, SSTableWriter, TableMeta};
 use std::collections::HashMap;
+use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
 
 /// Tunables for the LSM engine.
@@ -91,10 +92,12 @@ pub struct LsmEngine {
     open_tables: HashMap<u64, SSTable>,
     flushes: u64,
     compactions: u64,
+    _directory_lock: File,
 }
 
 impl LsmEngine {
-    /// Opens the engine rooted at `dir`, replaying its manifest.
+    /// Opens the engine rooted at `dir`, replaying its manifest under an
+    /// exclusive directory ownership lock.
     ///
     /// Recovery does three things, in order:
     ///
@@ -115,6 +118,21 @@ impl LsmEngine {
         }
         let dir = dir.as_ref().to_path_buf();
         std::fs::create_dir_all(&dir)?;
+        // Keep a stable file locked even when the manifest itself is replaced.
+        let lock_path = dir.join("LOCK");
+        let directory_lock = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&lock_path)?;
+        match directory_lock.try_lock() {
+            Ok(()) => {}
+            Err(std::fs::TryLockError::WouldBlock) => {
+                return Err(Error::Busy(format!("{} is already open", dir.display())));
+            }
+            Err(std::fs::TryLockError::Error(error)) => return Err(error.into()),
+        }
         let manifest_path = dir.join(MANIFEST_FILE);
 
         let state = Manifest::recover(&manifest_path)?;
@@ -163,6 +181,7 @@ impl LsmEngine {
             open_tables,
             flushes: 0,
             compactions: 0,
+            _directory_lock: directory_lock,
         })
     }
 
