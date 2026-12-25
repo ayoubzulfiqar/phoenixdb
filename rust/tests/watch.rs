@@ -240,3 +240,43 @@ fn sql_and_prefs_style_writes_are_published_too() {
     assert_eq!(seen.len(), 1, "a no-op delete is not a change: {seen:?}");
     assert_eq!(seen[0].key, b"pref:theme".to_vec());
 }
+
+#[test]
+fn concurrent_commits_publish_in_timestamp_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::open(
+        dir.path().join("order.pdb"),
+        Options {
+            sync_on_commit: false,
+            ..Options::default()
+        },
+    )
+    .unwrap();
+    let watcher = db.watch(
+        b"",
+        WatchOptions {
+            capacity: 2048,
+            ..WatchOptions::default()
+        },
+    );
+    std::thread::scope(|scope| {
+        for writer in 0..8u32 {
+            let db = &db;
+            scope.spawn(move || {
+                for index in 0..200 {
+                    let key = (writer * 200 + index).to_be_bytes();
+                    let txn = db.begin(false).unwrap();
+                    db.insert(txn, &key, b"value").unwrap();
+                    db.commit(txn).unwrap();
+                }
+            });
+        }
+    });
+    let events = watcher.try_poll();
+    assert_eq!(events.len(), 1600);
+    assert!(
+        events
+            .windows(2)
+            .all(|pair| pair[0].commit_ts < pair[1].commit_ts)
+    );
+}

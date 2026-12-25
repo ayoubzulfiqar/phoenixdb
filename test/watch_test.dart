@@ -2,6 +2,7 @@
 /// async streams, and collection document changes.
 library;
 
+import 'dart:async';
 import 'dart:io';
 
 import 'package:phoenixdb/phoenixdb.dart';
@@ -140,6 +141,47 @@ void main() {
           expect(seen.map((c) => c.keyString), ['user:1', 'user:2']);
           expect(seen.first.valueString, 'ada');
         } finally {
+          await db.close();
+        }
+      },
+    );
+
+    test(
+      'paused streams signal lost changes and preserve the newest item',
+      () async {
+        final db = await AsyncPhoenixDB.open(path);
+        final paused = Completer<void>();
+        final seen = <Change>[];
+        final newest = Completer<void>();
+        late StreamSubscription<Change> sub;
+        sub = db.changes(capacity: 1).listen((change) {
+          seen.add(change);
+          if (change.keyString == 'first') {
+            sub.pause();
+            paused.complete();
+          } else if (change.keyString == 'last') {
+            newest.complete();
+          }
+        });
+        try {
+          await db.insert(utf8Key('first'), utf8Value('v'));
+          await paused.future.timeout(const Duration(seconds: 5));
+          final batch = WriteBatch();
+          for (var i = 0; i < 10; i++) {
+            batch.put(utf8Key('a$i'), utf8Value('v'));
+          }
+          batch.put(utf8Key('last'), utf8Value('v'));
+          await db.write(batch);
+          sub.resume();
+          await newest.future.timeout(const Duration(seconds: 5));
+          expect(seen.map((change) => change.kind), [
+            ChangeKind.put,
+            ChangeKind.reset,
+            ChangeKind.put,
+          ]);
+          expect(seen[1].dropped, 10);
+        } finally {
+          await sub.cancel();
           await db.close();
         }
       },

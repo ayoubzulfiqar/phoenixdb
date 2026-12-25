@@ -494,15 +494,14 @@ impl Database {
             s.set_attribute("commit_ts", commit_ts.to_string());
         }
 
+        // Publish while holding the commit lock so a later writer cannot
+        // enqueue its changes first.
+        self.watchers.publish(&pending);
         if inner.wal.size() >= inner.next_auto_checkpoint {
             // The commit is already durable: a failed background checkpoint
             // must not turn it into an error. The next one retries.
             let _ = Self::checkpoint_locked(&mut inner, &self.metrics);
         }
-        // Outside the engine lock: a woken consumer usually reads straight
-        // away, and should not queue behind the commit that woke it.
-        drop(inner);
-        self.watchers.publish(&pending);
         Ok(())
     }
 
@@ -1044,11 +1043,8 @@ impl Database {
         inner.wal.set_lsn(meta.last_lsn);
         inner.wal.reset(meta.tree_ts, &[])?;
         inner.next_auto_checkpoint = self.options.checkpoint_bytes;
-        let restored_ts = meta.tree_ts;
-        drop(inner);
-        // Every key may have changed at once; watchers are told to re-read
-        // rather than sent a change per key.
-        self.watchers.publish_reset(restored_ts);
+        // Publish the reset before any later commit can publish its writes.
+        self.watchers.publish_reset(meta.tree_ts);
         Ok(())
     }
 

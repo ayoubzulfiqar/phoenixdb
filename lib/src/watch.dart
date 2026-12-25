@@ -65,12 +65,16 @@ class Change {
   /// Commit timestamp; changes arrive in this order.
   final int commitTs;
 
+  /// Changes lost before this reset. Zero for normal events and restores.
+  final int dropped;
+
   /// Creates a change.
   const Change({
     required this.kind,
     required this.key,
     required this.commitTs,
     this.value,
+    this.dropped = 0,
   });
 
   /// The key decoded as UTF-8.
@@ -100,11 +104,15 @@ class CollectionChange {
   /// Commit timestamp; changes arrive in this order.
   final int commitTs;
 
+  /// Changes lost before this reset. Zero for normal events and restores.
+  final int dropped;
+
   /// Creates a change.
   const CollectionChange({
     required this.id,
     required this.kind,
     required this.commitTs,
+    this.dropped = 0,
   });
 
   @override
@@ -156,7 +164,7 @@ class ChangeWatcher implements Finalizable {
   final NativeFinalizer _finalizer;
   bool _closed = false;
 
-  /// Changes dropped because the queue was full since the last [poll].
+  /// Total changes dropped by the native queue across completed polls.
   ///
   /// Non-zero means this consumer fell behind and lost the *oldest* changes:
   /// re-read what you are displaying rather than trusting the stream alone.

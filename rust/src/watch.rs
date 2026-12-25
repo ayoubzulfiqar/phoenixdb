@@ -15,7 +15,7 @@
 //! a UI: the newest state matters, and a lost prefix is a signal to re-read.
 //!
 //! Queues hold keys, and values only when [`WatchOptions::values`] is set, so
-//! a watcher over large values costs a pointer per change rather than a copy.
+//! a watcher without values does not retain or copy those payloads.
 //!
 //! # Example
 //!
@@ -106,21 +106,35 @@ struct Shared {
 }
 
 impl Shared {
-    fn push(&self, change: &Change) {
+    fn push(&self, changes: &[Change]) {
         let mut state = self.state.lock();
         if state.closed {
             return;
         }
-        if state.queue.len() >= self.options.capacity {
-            state.queue.pop_front();
-            state.dropped += 1;
+        let mut matched = false;
+        for change in changes {
+            if change.kind != ChangeKind::Reset && !change.key.starts_with(&self.prefix) {
+                continue;
+            }
+            if state.queue.len() >= self.options.capacity {
+                state.queue.pop_front();
+                state.dropped += 1;
+            }
+            state.queue.push_back(Change {
+                key: change.key.clone(),
+                value: if self.options.values {
+                    change.value.clone()
+                } else {
+                    None
+                },
+                kind: change.kind,
+                commit_ts: change.commit_ts,
+            });
+            matched = true;
         }
-        let mut change = change.clone();
-        if !self.options.values {
-            change.value = None;
+        if matched {
+            self.signal.notify_all();
         }
-        state.queue.push_back(change);
-        self.signal.notify_all();
     }
 
     fn close(&self) {
@@ -294,11 +308,7 @@ impl Registry {
         }
         let subs = self.subs.lock();
         for (_, shared) in subs.iter() {
-            for change in changes {
-                if change.kind == ChangeKind::Reset || change.key.starts_with(&shared.prefix) {
-                    shared.push(change);
-                }
-            }
+            shared.push(changes);
         }
     }
 

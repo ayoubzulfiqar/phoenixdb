@@ -17,6 +17,7 @@ import 'dart:typed_data';
 import 'collection.dart';
 import 'native/vector_bindings.dart' show VectorMetric;
 import 'watch.dart';
+import 'phoenixdb_base.dart' show PhoenixException;
 import 'watch_isolate.dart';
 import 'worker.dart';
 
@@ -141,6 +142,7 @@ class AsyncPhoenixCollection implements DocumentStore {
   final WorkerClient _worker;
   final int _dimensions;
   final Set<WatchSession> _watchers = {};
+  bool _closing = false;
 
   /// Directory the collection lives in.
   final String path;
@@ -219,7 +221,13 @@ class AsyncPhoenixCollection implements DocumentStore {
   /// Whether [close] has run (or the worker died).
   bool get isClosed => _worker.isClosed;
 
-  Future<Object?> _send(_Request r) => _worker.call(r);
+  Future<Object?> _send(_Request r) async {
+    if (_watchers.isNotEmpty) {
+      await Future.wait([for (final session in _watchers) session.ready]);
+    }
+    if (_closing) throw const PhoenixException(-2, 'watch owner is closing');
+    return _worker.call(r);
+  }
 
   void _checkVector(Float32List? v, String what) {
     if (v == null) return;
@@ -404,31 +412,18 @@ class AsyncPhoenixCollection implements DocumentStore {
       capacity: capacity,
       collection: true,
     );
-    late WatchSession session;
-    late StreamController<CollectionChange> controller;
-    controller = StreamController<CollectionChange>(
-      onListen: () {
-        session = WatchSession.start(spec);
-        _watchers.add(session);
-        session.batches.listen(
-          (batch) {
-            for (final change in batch) {
-              controller.add(change as CollectionChange);
-            }
-          },
-          onError: controller.addError,
-          onDone: () {
-            _watchers.remove(session);
-            if (!controller.isClosed) controller.close();
-          },
-        );
-      },
-      onCancel: () async {
-        await session.stop();
-        _watchers.remove(session);
-      },
+    return WatchSession.stream<CollectionChange>(
+      spec,
+      (change) => CollectionChange(
+        id: change.keyString,
+        kind: change.kind,
+        commitTs: change.commitTs,
+        dropped: change.dropped,
+      ),
+      register: (session) =>
+          !_closing && !_worker.isClosed && _watchers.add(session),
+      unregister: _watchers.remove,
     );
-    return controller.stream;
   }
 
   /// Syncs vectors and checkpoints documents.
@@ -437,9 +432,10 @@ class AsyncPhoenixCollection implements DocumentStore {
   /// Closes the collection, ends any [changes] streams, and stops the
   /// worker. Idempotent.
   Future<void> close() async {
-    for (final session in _watchers.toList()) {
-      await session.stop();
-    }
+    _closing = true;
+    await Future.wait([
+      for (final session in _watchers.toList()) session.stop(),
+    ]);
     _watchers.clear();
     await _worker.close(const _Request(_Op.close));
   }

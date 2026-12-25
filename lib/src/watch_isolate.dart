@@ -15,7 +15,6 @@ import 'dart:isolate';
 import 'dart:typed_data';
 
 import 'collection.dart';
-import 'native/vector_bindings.dart' show VectorMetric;
 import 'phoenixdb_base.dart';
 import 'watch.dart';
 
@@ -66,9 +65,12 @@ class _Failed {
   const _Failed(this.message, this.status);
 }
 
-/// Sent when the watched database closed, so no more changes can arrive.
-class _Finished {
-  const _Finished();
+enum _Control { acknowledge, stop }
+
+class _Batch {
+  final List<Change> changes;
+  final int dropped;
+  const _Batch(this.changes, this.dropped);
 }
 
 class _Boot {
@@ -79,16 +81,23 @@ class _Boot {
 
 void _watchMain(_Boot boot) async {
   final control = ReceivePort();
-  final Object resource;
-  final ChangeWatcher watcher;
+  Object? resource;
+  ChangeWatcher? watcher;
+  var stop = false;
+  Completer<void>? acknowledge;
+  control.listen((message) {
+    if (message == _Control.stop) stop = true;
+    final pending = acknowledge;
+    if (pending != null && !pending.isCompleted) pending.complete();
+  });
   try {
     if (boot.spec.collection) {
-      final c = PhoenixCollection.open(
+      final collection = PhoenixCollection.open(
         boot.spec.path,
         libraryPath: boot.spec.libraryPath,
       );
-      resource = c;
-      watcher = c.rawWatcher(capacity: boot.spec.capacity);
+      resource = collection;
+      watcher = collection.rawWatcher(capacity: boot.spec.capacity);
     } else {
       final db = PhoenixDatabase.open(
         boot.spec.path,
@@ -101,103 +110,168 @@ void _watchMain(_Boot boot) async {
         values: boot.spec.values,
       );
     }
+    boot.events.send(_Ready(control.sendPort));
+    while (!stop) {
+      final previous = watcher.dropped;
+      final changes = watcher.poll(timeout: _pollTimeout);
+      final dropped = watcher.dropped - previous;
+      if (changes.isNotEmpty || dropped > 0) {
+        final delivery = acknowledge = Completer<void>();
+        boot.events.send(_Batch(changes, dropped));
+        await delivery.future;
+        acknowledge = null;
+      }
+      if (watcher.isFinished) break;
+      // Allow the control port to run between blocking polls.
+      await Future<void>.delayed(Duration.zero);
+    }
   } on PhoenixException catch (e) {
     boot.events.send(_Failed(e.message, e.status));
-    control.close();
-    return;
   } catch (e) {
     boot.events.send(_Failed('$e', -1));
-    control.close();
-    return;
-  }
-
-  var stop = false;
-  control.listen((_) => stop = true);
-  boot.events.send(_Ready(control.sendPort));
-
-  while (!stop) {
-    List<Change> batch;
+  } finally {
     try {
-      batch = watcher.poll(timeout: _pollTimeout);
-    } on PhoenixException catch (e) {
-      boot.events.send(_Failed(e.message, e.status));
-      break;
+      watcher?.close();
+      switch (resource) {
+        case PhoenixCollection collection:
+          collection.close();
+        case PhoenixDatabase db:
+          db.close();
+      }
+    } finally {
+      control.close();
     }
-    if (batch.isNotEmpty) {
-      boot.events.send(
-        boot.spec.collection
-            ? [
-                for (final c in batch)
-                  CollectionChange(
-                    id: c.keyString,
-                    kind: c.kind,
-                    commitTs: c.commitTs,
-                  ),
-              ]
-            : batch,
-      );
-    }
-    if (watcher.isFinished) {
-      boot.events.send(const _Finished());
-      break;
-    }
-    // Let the control port be serviced between blocking polls.
-    await Future<void>.delayed(Duration.zero);
   }
-
-  watcher.close();
-  switch (resource) {
-    case PhoenixCollection c:
-      c.close();
-    case PhoenixDatabase db:
-      db.close();
-  }
-  control.close();
 }
 
-/// A running subscription: a stream of batches plus the way to stop it.
+/// A running subscription with one unacknowledged batch across isolates.
 class WatchSession {
-  final StreamController<List<Object>> _controller = StreamController(
-    sync: true,
-  );
   final ReceivePort _events = ReceivePort();
+  final Completer<void> _exited = Completer();
+  final Completer<void> _ready = Completer();
   SendPort? _control;
   bool _stopped = false;
 
   WatchSession._();
 
-  /// Batches of changes: `List<Change>`, or `List<CollectionChange>` when the
-  /// spec asked for a collection.
-  Stream<List<Object>> get batches => _controller.stream;
+  /// Completes when the subscription is registered or startup has failed.
+  Future<void> get ready => _ready.future;
 
-  /// Spawns the watcher isolate for [spec].
-  static WatchSession start(WatchSpec spec) {
-    final session = WatchSession._();
-    session._spawn(spec);
-    return session;
+  /// Stops the native subscription and waits for its isolate to exit.
+  Future<void> stop() {
+    _stopped = true;
+    _control?.send(_Control.stop);
+    return _exited.future;
   }
 
-  Future<void> _spawn(WatchSpec spec) async {
+  /// Creates a lazy stream and lets its owner track the subscription lifetime.
+  static Stream<T> stream<T>(
+    WatchSpec spec,
+    T Function(Change) project, {
+    required bool Function(WatchSession) register,
+    required void Function(WatchSession) unregister,
+  }) {
+    late StreamController<T> controller;
+    WatchSession? session;
+    var pendingAck = false;
+    var lastTs = 0;
+    void acknowledge() {
+      if (pendingAck && !controller.isPaused) {
+        pendingAck = false;
+        session?._control?.send(_Control.acknowledge);
+      }
+    }
+
+    controller = StreamController<T>(
+      sync: true,
+      onListen: () {
+        final active = WatchSession._();
+        if (!register(active)) {
+          scheduleMicrotask(() {
+            controller.addError(
+              const PhoenixException(-2, 'watch owner is closed'),
+            );
+            controller.close();
+          });
+          active._events.close();
+          return;
+        }
+        session = active;
+        active._start(
+          spec,
+          onBatch: (batch) {
+            pendingAck = true;
+            if (batch.dropped > 0) {
+              controller.add(
+                project(
+                  Change(
+                    kind: ChangeKind.reset,
+                    key: Uint8List(0),
+                    commitTs: batch.changes.isEmpty
+                        ? lastTs
+                        : batch.changes.first.commitTs,
+                    dropped: batch.dropped,
+                  ),
+                ),
+              );
+            }
+            for (final change in batch.changes) {
+              if (active._stopped) break;
+              lastTs = change.commitTs;
+              controller.add(project(change));
+            }
+            acknowledge();
+          },
+          onError: controller.addError,
+          onExit: () {
+            unregister(active);
+            controller.close();
+          },
+        );
+      },
+      onResume: acknowledge,
+      onCancel: () => session?.stop(),
+    );
+    return controller.stream;
+  }
+
+  Future<void> _start(
+    WatchSpec spec, {
+    required void Function(_Batch) onBatch,
+    required void Function(Object) onError,
+    required void Function() onExit,
+  }) async {
+    void finish() {
+      _stopped = true;
+      _events.close();
+      if (!_ready.isCompleted) _ready.complete();
+      if (!_exited.isCompleted) {
+        _exited.complete();
+        onExit();
+      }
+    }
+
     _events.listen((message) {
       switch (message) {
         case _Ready(control: final port):
           _control = port;
-          // A stop that arrived before the isolate was ready.
-          if (_stopped) {
-            port.send(null);
+          _ready.complete();
+          if (_stopped) port.send(_Control.stop);
+        case _Batch batch:
+          if (!_stopped) onBatch(batch);
+        case _Failed(message: final detail, status: final status):
+          if (!_stopped) onError(PhoenixException(status, detail));
+        case List<Object?> error:
+          if (!_stopped) {
+            onError(
+              PhoenixException(
+                -1,
+                'watch isolate failed: ${error.firstOrNull}',
+              ),
+            );
           }
-        case List<Object> batch:
-          if (!_controller.isClosed) _controller.add(batch);
-        case _Failed(message: final m, status: final s):
-          if (!_controller.isClosed) {
-            _controller.addError(PhoenixException(s, m));
-          }
-          _finish();
-        case _Finished():
-          _finish();
         case null:
-          // The isolate exited (onExit sends null).
-          _finish();
+          finish();
       }
     });
     try {
@@ -208,89 +282,9 @@ class WatchSession {
         onExit: _events.sendPort,
         onError: _events.sendPort,
       );
-      if (_stopped) await stop();
     } catch (e) {
-      if (!_controller.isClosed) {
-        _controller.addError(PhoenixException(-1, 'watch isolate failed: $e'));
-      }
-      _finish();
+      if (!_stopped) onError(PhoenixException(-1, 'watch isolate failed: $e'));
+      finish();
     }
   }
-
-  void _finish() {
-    _stopped = true;
-    _events.close();
-    if (!_controller.isClosed) _controller.close();
-  }
-
-  /// Stops the subscription and releases its isolate. Idempotent.
-  Future<void> stop() async {
-    if (_stopped) {
-      _finish();
-      return;
-    }
-    _stopped = true;
-    _control?.send(null);
-    // The isolate exits on its own once the poll returns; do not kill it, so
-    // it can close its handle and release the engine reference cleanly.
-    await Future<void>.delayed(_pollTimeout + const Duration(milliseconds: 50));
-    _finish();
-  }
 }
-
-/// A stream of key/value changes for [spec], ending when the subscription is
-/// cancelled or the database closes.
-Stream<Change> watchChanges(WatchSpec spec) {
-  late WatchSession session;
-  late StreamController<Change> controller;
-  StreamSubscription<List<Object>>? sub;
-  controller = StreamController<Change>(
-    onListen: () {
-      session = WatchSession.start(spec);
-      sub = session.batches.listen(
-        (batch) {
-          for (final change in batch) {
-            controller.add(change as Change);
-          }
-        },
-        onError: controller.addError,
-        onDone: controller.close,
-      );
-    },
-    onCancel: () async {
-      await session.stop();
-      await sub?.cancel();
-    },
-  );
-  return controller.stream;
-}
-
-/// A stream of document changes for a collection [spec].
-Stream<CollectionChange> watchCollectionChanges(WatchSpec spec) {
-  late WatchSession session;
-  late StreamController<CollectionChange> controller;
-  StreamSubscription<List<Object>>? sub;
-  controller = StreamController<CollectionChange>(
-    onListen: () {
-      session = WatchSession.start(spec);
-      sub = session.batches.listen(
-        (batch) {
-          for (final change in batch) {
-            controller.add(change as CollectionChange);
-          }
-        },
-        onError: controller.addError,
-        onDone: controller.close,
-      );
-    },
-    onCancel: () async {
-      await session.stop();
-      await sub?.cancel();
-    },
-  );
-  return controller.stream;
-}
-
-/// Kept so the collection watcher can adopt an existing layout without the
-/// caller restating it.
-const defaultWatchMetric = VectorMetric.cosine;

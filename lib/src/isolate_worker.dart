@@ -203,6 +203,7 @@ void _workerMain(_Boot boot) => serveWorker<PhoenixDatabase>(
 class AsyncPhoenixDB {
   final WorkerClient _worker;
   final Set<WatchSession> _watchers = {};
+  bool _closing = false;
 
   /// Path this client opened.
   final String path;
@@ -238,7 +239,7 @@ class AsyncPhoenixDB {
   /// cannot share the worker that serves the other calls — and ends when it is
   /// cancelled or the database closes. Set [values] to receive each written
   /// value. A consumer that falls behind loses the oldest changes past
-  /// [capacity] and can tell from the gap; re-read if that matters.
+  /// [capacity] and receives a reset with the dropped count.
   ///
   /// ```dart
   /// final sub = db.changes(prefix: utf8Key('user:')).listen((c) {
@@ -262,37 +263,25 @@ class AsyncPhoenixDB {
       capacity: capacity,
       values: values,
     );
-    late WatchSession session;
-    late StreamController<Change> controller;
-    controller = StreamController<Change>(
-      onListen: () {
-        session = WatchSession.start(spec);
-        _watchers.add(session);
-        session.batches.listen(
-          (batch) {
-            for (final change in batch) {
-              controller.add(change as Change);
-            }
-          },
-          onError: controller.addError,
-          onDone: () {
-            _watchers.remove(session);
-            if (!controller.isClosed) controller.close();
-          },
-        );
-      },
-      onCancel: () async {
-        await session.stop();
-        _watchers.remove(session);
-      },
+    return WatchSession.stream<Change>(
+      spec,
+      (change) => change,
+      register: (session) =>
+          !_closing && !_worker.isClosed && _watchers.add(session),
+      unregister: _watchers.remove,
     );
-    return controller.stream;
   }
 
   /// Whether [close] has already run (or the worker died).
   bool get isClosed => _worker.isClosed;
 
-  Future<Object?> _send(_Request request) => _worker.call(request);
+  Future<Object?> _send(_Request request) async {
+    if (_watchers.isNotEmpty) {
+      await Future.wait([for (final session in _watchers) session.ready]);
+    }
+    if (_closing) throw const PhoenixException(-2, 'watch owner is closing');
+    return _worker.call(request);
+  }
 
   /// Begins a transaction and returns its id.
   Future<int> beginTransaction({bool readOnly = false}) async =>
@@ -328,15 +317,13 @@ class AsyncPhoenixDB {
     bool endInclusive = false,
     int limit = 0,
     int? txnId,
-  }) async =>
-      await _send(
-            _Request(
-              _Op.scan,
-              txnId: txnId,
-              args: _ScanArgs(start, end, startInclusive, endInclusive, limit),
-            ),
-          )
-          as List<PhoenixEntry>;
+  }) async => await _send(
+    _Request(
+      _Op.scan,
+      txnId: txnId,
+      args: _ScanArgs(start, end, startInclusive, endInclusive, limit),
+    ),
+  ) as List<PhoenixEntry>;
 
   /// Pairs whose key starts with [prefix]; see [PhoenixDatabase.scanPrefix].
   Future<List<PhoenixEntry>> scanPrefix(
@@ -420,14 +407,13 @@ class AsyncPhoenixDB {
     int? txnId,
   }) async => SqlResult.fromJson(
     await _send(
-          _Request(
-            _Op.query,
-            text: sql,
-            txnId: txnId,
-            args: params == null ? null : List<Object?>.of(params),
-          ),
-        )
-        as String,
+      _Request(
+        _Op.query,
+        text: sql,
+        txnId: txnId,
+        args: params == null ? null : List<Object?>.of(params),
+      ),
+    ) as String,
   );
 
   /// Merges pending versions, flushes, and rewrites the WAL.
@@ -511,9 +497,10 @@ class AsyncPhoenixDB {
   /// Closes the database, ends any [changes] streams, and stops the worker.
   /// Idempotent.
   Future<void> close() async {
-    for (final session in _watchers.toList()) {
-      await session.stop();
-    }
+    _closing = true;
+    await Future.wait([
+      for (final session in _watchers.toList()) session.stop(),
+    ]);
     _watchers.clear();
     await _worker.close(const _Request(_Op.close));
   }
