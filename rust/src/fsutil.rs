@@ -4,8 +4,9 @@
 //! exclusive advisory locks, and directory `fsync` for durable renames.
 
 use crate::error::{Error, Result};
-use std::fs::File;
-use std::path::Path;
+use std::fs::{File, OpenOptions};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Reads exactly `buf.len()` bytes at `offset`.
 pub(crate) fn read_at(file: &File, buf: &mut [u8], offset: u64) -> Result<()> {
@@ -111,4 +112,59 @@ pub(crate) fn try_sync_parent_dir(path: &Path) -> std::io::Result<()> {
     #[cfg(not(unix))]
     let _ = path;
     Ok(())
+}
+
+/// An exclusive lock on a name which does not change when data is replaced.
+pub(crate) fn lock_path(path: &Path) -> Result<File> {
+    let mut name = path.as_os_str().to_os_string();
+    name.push(".lock");
+    let lease = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(PathBuf::from(name))?;
+    match lease.try_lock() {
+        Ok(()) => Ok(lease),
+        Err(std::fs::TryLockError::WouldBlock) => {
+            Err(Error::Busy(format!("{} is already open", path.display())))
+        }
+        Err(std::fs::TryLockError::Error(error)) => Err(error.into()),
+    }
+}
+
+/// A private staging directory on the same filesystem as the published path.
+pub(crate) struct StagingDir(PathBuf);
+
+impl StagingDir {
+    pub(crate) fn beside(path: &Path) -> Result<Self> {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        std::fs::create_dir_all(parent)?;
+        loop {
+            let sequence = NEXT.fetch_add(1, Ordering::Relaxed);
+            let private = parent.join(format!(
+                ".phoenixdb-stage-{}-{sequence}",
+                std::process::id()
+            ));
+            match std::fs::create_dir(&private) {
+                Ok(()) => return Ok(Self(private)),
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for StagingDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
 }

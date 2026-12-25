@@ -440,24 +440,29 @@ impl Pager {
         if src == self.path {
             return Err(Error::invalid("cannot restore a database onto itself"));
         }
-        let src_file = File::open(src)?;
+        let source = Self::open(src, DEFAULT_CACHE_PAGES)?;
+        self.replace_from(&source, self.meta)
+    }
+
+    pub(crate) fn replace_from(&mut self, source: &Self, minimum: MetaData) -> Result<()> {
+        let src_file = &source.file;
         let len = src_file.metadata()?.len();
         if len == 0 || len % PAGE_SIZE as u64 != 0 {
             return Err(Error::corrupt(format!(
                 "{} is not a PhoenixDB file (length {len})",
-                src.display()
+                source.path.display()
             )));
         }
         let pages = u32::try_from(len / PAGE_SIZE as u64)
             .map_err(|_| Error::Full("backup has too many pages".into()))?;
         let mut buf = vec![0u8; PAGE_SIZE];
-        read_at(&src_file, &mut buf, 0)?;
+        read_at(src_file, &mut buf, 0)?;
         let meta = Page::from_bytes(&buf)?.read_meta()?;
         if meta.page_count > pages || meta.root >= meta.page_count {
             return Err(Error::corrupt("backup meta page is inconsistent"));
         }
         for id in 1..meta.page_count {
-            read_at(&src_file, &mut buf, u64::from(id) * PAGE_SIZE as u64)?;
+            read_at(src_file, &mut buf, u64::from(id) * PAGE_SIZE as u64)?;
             Page::from_bytes(&buf)?;
         }
 
@@ -477,8 +482,21 @@ impl Pager {
             header[16..20].copy_from_slice(&pages.to_le_bytes());
             crc.update(&header);
             out.write_all(&header)?;
+            // Publish the replacement with nondecreasing counters in the
+            // same journal transaction as its data, including after a crash.
+            let mut installed = meta;
+            installed.tree_ts = installed.tree_ts.max(minimum.tree_ts);
+            installed.next_txn_id = installed.next_txn_id.max(minimum.next_txn_id);
+            installed.last_lsn = installed.last_lsn.max(minimum.last_lsn);
+            let mut meta_page = Page::new(0, PageType::Meta, Some(&self.pool));
+            meta_page.write_meta(&installed);
+            meta_page.finalize();
             for id in 0..pages {
-                read_at(&src_file, &mut buf, u64::from(id) * PAGE_SIZE as u64)?;
+                if id == 0 {
+                    buf.copy_from_slice(meta_page.as_bytes());
+                } else {
+                    read_at(src_file, &mut buf, u64::from(id) * PAGE_SIZE as u64)?;
+                }
                 let mut entry_head = [0u8; 8];
                 entry_head[0..4].copy_from_slice(&id.to_le_bytes());
                 crc.update(&entry_head);
@@ -494,7 +512,7 @@ impl Pager {
         }
         journal.sync_all()?;
         drop(journal);
-        sync_parent_dir(&self.journal_path);
+        crate::fsutil::try_sync_parent_dir(&self.journal_path)?;
 
         // Unmap before a possible shrink: touching a mapping past EOF faults.
         self.map = Mmap::empty();

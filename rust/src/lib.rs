@@ -175,6 +175,7 @@ pub struct Database {
     watchers: Arc<watch::Registry>,
     /// Set by [`Database::simulate_crash`]: skip the checkpoint in `Drop`.
     crashed: bool,
+    _path_lease: Arc<std::fs::File>,
 }
 
 impl Database {
@@ -190,6 +191,11 @@ impl Database {
         {
             std::fs::create_dir_all(parent)?;
         }
+        let lease = Arc::new(fsutil::lock_path(&path)?);
+        Self::open_with_lease(path, options, lease)
+    }
+
+    fn open_with_lease(path: PathBuf, options: Options, lease: Arc<std::fs::File>) -> Result<Self> {
         let wal_path = Self::wal_path(&path);
         let exporter = Arc::new(CollectingExporter::new(1024));
         let tracer = Tracer::new(exporter.clone());
@@ -257,6 +263,7 @@ impl Database {
             writer_turn: parking_lot::Mutex::new(()),
             watchers: watch::Registry::new(),
             crashed: false,
+            _path_lease: lease,
         };
         if db.tracing_enabled() {
             let _span = db
@@ -957,22 +964,31 @@ impl Database {
                 .span("backup")
                 .with_attribute("target", target.display().to_string())
         });
-        refuse_if_open(target)?;
-        let tmp = sidecar(target, ".tmp");
-        remove_database_files(&tmp);
-
+        let staging = fsutil::StagingDir::beside(target)?;
+        let lease = Arc::new(fsutil::lock_path(target)?);
+        let scratch = staging.path().join("backup.pdb");
         let snapshot = self.begin(true)?;
-        let built = self.copy_snapshot_to(snapshot, &tmp);
-        let _ = self.rollback(snapshot);
-        if let Err(e) = built {
-            remove_database_files(&tmp);
-            return Err(e);
+        let built = self.copy_snapshot_to(snapshot, &scratch);
+        self.rollback(snapshot)?;
+        built?;
+
+        // Make the existing sidecars safe before replacement. A crash or
+        // failed rename still leaves the old target with all of its data.
+        if target.try_exists()? {
+            let previous =
+                Self::open_with_lease(target.to_path_buf(), self.options, lease.clone())?;
+            previous.checkpoint()?;
+            drop(previous);
+        } else if Self::wal_path(target).try_exists()?
+            || Pager::journal_path(target).try_exists()?
+        {
+            return Err(Error::invalid(
+                "backup destination has sidecars but no database file",
+            ));
         }
-        // A stale log next to the target would be replayed over the backup.
-        remove_sidecars(target);
-        std::fs::rename(&tmp, target)?;
-        fsutil::sync_parent_dir(target);
-        remove_database_files(&tmp);
+        std::fs::rename(&scratch, target)?;
+        fsutil::try_sync_parent_dir(target)?;
+        drop(lease);
         Ok(())
     }
 
@@ -1000,22 +1016,17 @@ impl Database {
                 .span("restore")
                 .with_attribute("source", source.display().to_string())
         });
-        // Validate before touching anything. A backup that still has a log
-        // (not one made by `backup`) is opened once so its log is folded in.
-        let source_wal = Self::wal_path(source);
-        if std::fs::metadata(&source_wal).is_ok_and(|m| m.len() > 64) {
-            let folded = Database::open(source, Options::default())?;
-            folded.verify()?;
-        } else {
-            if std::fs::metadata(source)?.len() == 0 {
-                return Err(Error::invalid(format!(
-                    "{} is empty, not a PhoenixDB backup",
-                    source.display()
-                )));
-            }
-            let pager = Pager::open(source, 64)?;
-            self.inner.read().tree.check(&pager)?;
+        if std::fs::metadata(source)?.len() == 0 {
+            return Err(Error::invalid(format!(
+                "{} is empty, not a PhoenixDB backup",
+                source.display()
+            )));
         }
+        // Hold the same source and its locks from verification through the
+        // journal copy, including on Windows where the file lock is mandatory.
+        let source_db = Database::open(source, Options::default())?;
+        source_db.verify()?;
+        let source_inner = source_db.inner.read();
 
         let mut inner = self.inner.write();
         if inner.versions.active_count() > 0 {
@@ -1026,9 +1037,11 @@ impl Database {
         // Empty the log first, so a crash after the swap can never replay the
         // old database's commits over the restored one.
         Self::checkpoint_locked(&mut inner, &self.metrics)?;
-        inner.pager.replace_contents(source)?;
+        let minimum = inner.pager.meta();
+        inner.pager.replace_from(&source_inner.pager, minimum)?;
         let meta = inner.pager.meta();
         inner.versions = VersionStore::new(meta.tree_ts + 1, meta.next_txn_id);
+        inner.wal.set_lsn(meta.last_lsn);
         inner.wal.reset(meta.tree_ts, &[])?;
         inner.next_auto_checkpoint = self.options.checkpoint_bytes;
         let restored_ts = meta.tree_ts;
@@ -1055,26 +1068,22 @@ impl Database {
         // With no live snapshot this merges every version: the tree is the
         // whole database.
         Self::checkpoint_locked(&mut inner, &self.metrics)?;
-        let scratch = sidecar(&self.path, ".compact");
-        remove_database_files(&scratch);
-        let built = {
-            let source: &Inner = &inner;
-            copy_into_new_database(&scratch, self.options, |lo, emit| {
-                source
-                    .tree
-                    .range_iter(&source.pager, lo, Bound::Unbounded, emit)
-            })
-        };
-        let outcome = built.and_then(|()| {
-            inner.pager.replace_contents(&scratch)?;
-            let meta = inner.pager.meta();
-            inner.versions = VersionStore::new(meta.tree_ts + 1, meta.next_txn_id);
-            inner.wal.reset(meta.tree_ts, &[])?;
-            inner.next_auto_checkpoint = inner.checkpoint_bytes;
-            Ok(())
-        });
-        remove_database_files(&scratch);
-        outcome
+        let staging = fsutil::StagingDir::beside(&self.path)?;
+        let scratch = staging.path().join("compact.pdb");
+        copy_into_new_database(&scratch, self.options, |lo, emit| {
+            inner
+                .tree
+                .range_iter(&inner.pager, lo, Bound::Unbounded, emit)
+        })?;
+        let source = Pager::open(&scratch, self.options.cache_pages)?;
+        let minimum = inner.pager.meta();
+        inner.pager.replace_from(&source, minimum)?;
+        let meta = inner.pager.meta();
+        inner.versions = VersionStore::new(meta.tree_ts + 1, meta.next_txn_id);
+        inner.wal.set_lsn(meta.last_lsn);
+        inner.wal.reset(meta.tree_ts, &[])?;
+        inner.next_auto_checkpoint = inner.checkpoint_bytes;
+        Ok(())
     }
 
     /// Flushes and checkpoints; called by `Drop` and `phoenix_close`.
@@ -1192,52 +1201,10 @@ pub fn prefix_successor(prefix: &[u8]) -> Option<Vec<u8>> {
     None
 }
 
-fn sidecar(path: &Path, suffix: &str) -> PathBuf {
-    let mut s = path.as_os_str().to_os_string();
-    s.push(suffix);
-    PathBuf::from(s)
-}
-
-/// Removes a database file and its WAL/journal sidecars, ignoring absence.
-fn remove_database_files(path: &Path) {
-    let _ = std::fs::remove_file(path);
-    remove_sidecars(path);
-}
-
-/// Removes only the WAL/journal sidecars of a database file.
-fn remove_sidecars(path: &Path) {
-    for p in [
-        Database::wal_path(path),
-        sidecar(&Database::wal_path(path), ".tmp"),
-        Pager::journal_path(path),
-    ] {
-        let _ = std::fs::remove_file(p);
-    }
-}
-
 fn same_file(a: &Path, b: &Path) -> bool {
     match (a.canonicalize(), b.canonicalize()) {
         (Ok(x), Ok(y)) => x == y,
         _ => a == b,
-    }
-}
-
-/// Fails if `path` is a database some handle currently has open.
-fn refuse_if_open(path: &Path) -> Result<()> {
-    let Ok(file) = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(path)
-    else {
-        return Ok(()); // does not exist (or cannot be opened): nothing to clobber
-    };
-    match file.try_lock() {
-        Ok(()) => Ok(()),
-        Err(std::fs::TryLockError::WouldBlock) => Err(Error::Busy(format!(
-            "{} is an open database; close it before overwriting it",
-            path.display()
-        ))),
-        Err(std::fs::TryLockError::Error(_)) => Ok(()),
     }
 }
 

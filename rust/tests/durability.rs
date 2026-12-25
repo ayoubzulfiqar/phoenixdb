@@ -633,3 +633,40 @@ fn corrupted_wal_frame_does_not_discard_later_commits() {
     let recovered = Database::open(&path, Options::default()).unwrap();
     assert_eq!(recovered.get_auto(b"last").unwrap(), b"committed");
 }
+
+#[test]
+fn backup_replaces_a_closed_target_with_uncheckpointed_data() {
+    let dir = tempfile::tempdir().unwrap();
+    let database = Database::open(dir.path().join("source.pdb"), Options::default()).unwrap();
+    database.put_auto(b"new", b"value").unwrap();
+    let target = dir.path().join("target.pdb");
+    let previous = Database::open(&target, Options::default()).unwrap();
+    previous.put_auto(b"old", b"value").unwrap();
+    previous.simulate_crash();
+    database.backup(&target).unwrap();
+    let backup = Database::open(&target, Options::default()).unwrap();
+    assert_eq!(backup.get_auto(b"new").unwrap(), b"value");
+    assert!(matches!(
+        backup.get_auto(b"old"),
+        Err(phoenixdb::Error::NotFound)
+    ));
+}
+
+#[test]
+fn rebuilding_preserves_the_commit_and_transaction_clocks() {
+    let dir = tempfile::tempdir().unwrap();
+    let database = Database::open(dir.path().join("source.pdb"), Options::default()).unwrap();
+    for byte in 0..50 {
+        database.put_auto(b"one", &[byte]).unwrap();
+    }
+    let before = database.stats().commit_ts;
+    let old_id = database.begin(true).unwrap();
+    database.rollback(old_id).unwrap();
+    database.compact().unwrap();
+    let new_id = database.begin(true).unwrap();
+    assert!(new_id > old_id);
+    database.rollback(new_id).unwrap();
+    assert_eq!(database.stats().commit_ts, before);
+    database.put_auto(b"one", b"last").unwrap();
+    assert!(database.stats().commit_ts > before);
+}

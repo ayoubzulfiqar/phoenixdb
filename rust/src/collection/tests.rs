@@ -979,3 +979,24 @@ fn verify_compact_and_backup_report_and_reclaim() {
         "the vectors came along"
     );
 }
+
+#[test]
+fn failed_backup_leaves_existing_destination_untouched() {
+    let dir = tempfile::tempdir().unwrap();
+    let c = open(&dir.path().join("source"), 2);
+    c.upsert(&[doc("new", "new", json!({}), Some(vec![1.0, 0.0]))])
+        .unwrap();
+    let backup = dir.path().join("backup");
+    std::fs::create_dir_all(backup.join("vectors.pvec")).unwrap();
+    assert!(c.backup(&backup).is_err());
+    assert!(backup.join("vectors.pvec").is_dir());
+    assert!(!backup.join("docs.pdb").exists());
+    let empty = dir.path().join("empty");
+    std::fs::create_dir(&empty).unwrap();
+    c.backup(&empty).unwrap();
+    let restored = open(&empty, 2);
+    assert_eq!(
+        restored.get("new", true).unwrap().unwrap().vector,
+        Some(vec![1.0, 0.0])
+    );
+}

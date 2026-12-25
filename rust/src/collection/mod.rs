@@ -1648,7 +1648,8 @@ impl Collection {
 
     /// Writes a consistent, compacted copy of the collection into `dir`.
     ///
-    /// The copy is a complete collection directory: open it with
+    /// The destination must be absent or an empty directory. The copy is a
+    /// complete collection directory: open it with
     /// [`Collection::open`]. Writes are excluded while it is taken, so the
     /// documents, their metadata index and the vectors all belong to the same
     /// moment. Restoring is a file-level operation: close the collection,
@@ -1658,18 +1659,45 @@ impl Collection {
         if dir == self.dir {
             return Err(Error::invalid("cannot back a collection up onto itself"));
         }
-        let _turn = self.db.serialize_writes();
-        std::fs::create_dir_all(dir)?;
-        self.db.backup(dir.join("docs.pdb"))?;
-        if let Some(engine) = &self.vectors {
-            // Through the engine, not `std::fs::copy`: it holds an exclusive
-            // lock on the vector file, and on Windows that lock stops any
-            // other handle from reading it.
-            engine.copy_to(dir.join("vectors.pvec"))?;
+        let staging = crate::fsutil::StagingDir::beside(dir)?;
+        let lease = crate::fsutil::lock_path(dir)?;
+        let target_exists = dir.try_exists()?;
+        if target_exists && dir.read_dir()?.next().is_some() {
+            return Err(Error::invalid(
+                "collection backup destination must be empty",
+            ));
         }
-        // The copy has never been open, so it carries no unclean marker.
-        let copy = Database::open(dir.join("docs.pdb"), Options::default())?;
-        let _ = copy.delete_auto(OPEN_KEY);
+        {
+            let _turn = self.db.serialize_writes();
+            let image = staging.path();
+            self.db.backup(image.join("docs.pdb"))?;
+            if let Some(engine) = &self.vectors {
+                engine.copy_to(image.join("vectors.pvec"))?;
+            }
+            let copy = Database::open(image.join("docs.pdb"), Options::default())?;
+            match copy.delete_auto(OPEN_KEY) {
+                Ok(()) | Err(Error::NotFound) => {}
+                Err(error) => return Err(error),
+            }
+            copy.checkpoint()?;
+            copy.verify()?;
+        }
+        crate::fsutil::try_sync_parent_dir(&staging.path().join("docs.pdb"))?;
+        #[cfg(windows)]
+        if target_exists {
+            // Windows cannot rename a directory over an existing directory.
+            // remove_dir fails atomically if another process populated it.
+            std::fs::remove_dir(dir)?;
+        }
+        if let Err(error) = std::fs::rename(staging.path(), dir) {
+            #[cfg(windows)]
+            if target_exists {
+                let _ = std::fs::create_dir(dir);
+            }
+            return Err(error.into());
+        }
+        crate::fsutil::try_sync_parent_dir(dir)?;
+        drop(lease);
         Ok(())
     }
 
