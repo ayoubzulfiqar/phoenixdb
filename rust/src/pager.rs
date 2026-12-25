@@ -25,7 +25,7 @@
 //! touched). Either way the file holds exactly the state of one flush.
 
 use crate::error::{Error, Result};
-use crate::fsutil::{lock_exclusive, read_at, sync_parent_dir, write_at};
+use crate::fsutil::{lock_exclusive, read_at, write_at};
 use crate::mmap::Mmap;
 use crate::page::{MetaData, PAGE_SIZE, Page, PageType, SENTINEL};
 use lru::LruCache;
@@ -166,7 +166,7 @@ impl Pager {
         )?;
 
         self.file.sync_all()?;
-        sync_parent_dir(&self.path);
+        crate::fsutil::try_sync_parent_dir(&self.path)?;
         self.meta = meta;
         self.refresh_map()?;
         Ok(())
@@ -376,7 +376,6 @@ impl Pager {
 
     /// Writes and `fsync`s the journal for one flush.
     fn write_journal(&mut self, pages: &[Page], target_pages: u32) -> Result<()> {
-        let existed = self.journal_path.exists();
         let file = OpenOptions::new()
             .write(true)
             .create(true)
@@ -406,10 +405,8 @@ impl Pager {
         out.flush()?;
         drop(out);
         file.sync_all()?;
-        if !existed {
-            // A journal whose directory entry is lost cannot be replayed.
-            sync_parent_dir(&self.journal_path);
-        }
+        // A journal whose directory entry is lost cannot be replayed.
+        crate::fsutil::try_sync_parent_dir(&self.journal_path)?;
         Ok(())
     }
 

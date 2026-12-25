@@ -412,6 +412,12 @@ pub struct EngineMetrics {
     // ---- checkpoints ----
     /// Checkpoints completed (merge + atomic flush + WAL reset).
     pub checkpoints: Counter,
+    /// Checkpoint attempts that returned an error.
+    pub checkpoint_failures: Counter,
+    /// Bytes currently retained in the WAL.
+    pub wal_size_bytes: Gauge,
+    /// Age of the oldest active snapshot, or zero.
+    pub oldest_snapshot_age_millis: Gauge,
     /// Wall-clock time per checkpoint.
     pub checkpoint_latency: Histogram,
 
@@ -516,8 +522,11 @@ impl EngineMetrics {
             self.scan_latency.p99_micros(),
         ));
         s.push_str(&format!(
-            "ckpt   checkpoints={} p50={}us p99={}us\n",
+            "ckpt   checkpoints={} failures={} wal_bytes={} oldest_snapshot_ms={} p50={}us p99={}us\n",
             self.checkpoints.get(),
+            self.checkpoint_failures.get(),
+            self.wal_size_bytes.get(),
+            self.oldest_snapshot_age_millis.get(),
             self.checkpoint_latency.p50_micros(),
             self.checkpoint_latency.p99_micros(),
         ));
@@ -619,6 +628,25 @@ impl EngineMetrics {
             "phoenixdb_checkpoints_total",
             "Checkpoints completed",
             self.checkpoints.get(),
+        );
+
+        counter(
+            &mut s,
+            "phoenixdb_checkpoint_failures_total",
+            "Checkpoint attempts that failed",
+            self.checkpoint_failures.get(),
+        );
+        gauge(
+            &mut s,
+            "phoenixdb_wal_size_bytes",
+            "Bytes retained in the WAL",
+            self.wal_size_bytes.get() as f64,
+        );
+        gauge(
+            &mut s,
+            "phoenixdb_oldest_snapshot_age_ms",
+            "Age of the oldest active snapshot in milliseconds",
+            self.oldest_snapshot_age_millis.get() as f64,
         );
 
         gauge(

@@ -31,6 +31,7 @@
 //!    written behind garbage that would hide them from the next recovery.
 
 use crate::error::{Error, Result};
+use bincode::Options;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions};
@@ -516,7 +517,19 @@ impl Wal {
             if len == 0 || len > MAX_RECORD_BYTES {
                 return Err(corrupt("invalid frame length"));
             }
-            if u64::from(len) > total - offset - 8 {
+            let available = total - offset - 8;
+            if u64::from(len) > available {
+                // A complete record inside this allegedly incomplete frame
+                // proves the length header is corrupt. In particular, do
+                // not cut off later commits behind an inflated length.
+                if bincode::options()
+                    .with_fixint_encoding()
+                    .with_limit(available)
+                    .deserialize_from::<_, WalRecord>(&mut input)
+                    .is_ok()
+                {
+                    return Err(corrupt("frame length exceeds its complete record"));
+                }
                 break;
             }
             payload.resize(len as usize, 0);

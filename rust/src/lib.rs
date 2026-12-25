@@ -146,6 +146,7 @@ struct Inner {
     next_auto_checkpoint: u64,
     /// The configured base threshold ([`Options::checkpoint_bytes`]).
     checkpoint_bytes: u64,
+    checkpoint_retry_at: Option<std::time::Instant>,
 }
 
 /// The embedded database handle.
@@ -181,7 +182,7 @@ impl Database {
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
         {
-            std::fs::create_dir_all(parent)?;
+            fsutil::create_dir_all_durable(parent)?;
         }
         let lease = Arc::new(fsutil::lock_path(&path)?);
         Self::open_with_lease(path, options, lease)
@@ -236,6 +237,7 @@ impl Database {
             tree,
             next_auto_checkpoint: options.checkpoint_bytes,
             checkpoint_bytes: options.checkpoint_bytes,
+            checkpoint_retry_at: None,
         };
 
         if replayed > 0 {
@@ -489,10 +491,16 @@ impl Database {
         // Publish while holding the commit lock so a later writer cannot
         // enqueue its changes first.
         self.watchers.publish(&pending);
-        if inner.wal.size() >= inner.next_auto_checkpoint {
-            // The commit is already durable: a failed background checkpoint
-            // must not turn it into an error. The next one retries.
-            let _ = Self::checkpoint_locked(&mut inner, &self.metrics);
+        if inner.wal.size() >= inner.next_auto_checkpoint
+            && inner
+                .checkpoint_retry_at
+                .is_none_or(|at| std::time::Instant::now() >= at)
+            && let Err(error) = Self::checkpoint_locked(&mut inner, &self.metrics)
+            && let Some(span) = span.as_mut()
+        {
+            // The commit already succeeded. Its span reports storage
+            // maintenance separately from the outcome of the commit.
+            span.set_attribute("checkpoint_error", error.to_string());
         }
         Ok(())
     }
@@ -620,14 +628,33 @@ impl Database {
     /// Merges committed versions into the tree, flushes, and rewrites the WAL.
     pub fn checkpoint(&self) -> Result<()> {
         let mut inner = self.inner.write();
-        let _span = self
+        let mut span = self
             .tracing_enabled()
             .then(|| self.tracer.span("checkpoint"));
-        Self::checkpoint_locked(&mut inner, &self.metrics)
+        let result = Self::checkpoint_locked(&mut inner, &self.metrics);
+        if let Err(error) = &result
+            && let Some(span) = span.as_mut()
+        {
+            span.set_error(error.to_string());
+        }
+        result
     }
 
     fn checkpoint_locked(inner: &mut Inner, metrics: &EngineMetrics) -> Result<()> {
         let _timer = Timer::start(&metrics.checkpoint_latency);
+        let result = Self::write_checkpoint(inner);
+        if result.is_ok() {
+            inner.checkpoint_retry_at = None;
+            metrics.checkpoints.increment();
+        } else {
+            inner.checkpoint_retry_at =
+                Some(std::time::Instant::now() + std::time::Duration::from_secs(1));
+            metrics.checkpoint_failures.increment();
+        }
+        result
+    }
+
+    fn write_checkpoint(inner: &mut Inner) -> Result<()> {
         let watermark = inner.versions.merge_watermark();
         let Inner {
             pager,
@@ -663,7 +690,6 @@ impl Database {
         inner.next_auto_checkpoint = inner
             .checkpoint_bytes
             .max(inner.wal.size().saturating_mul(2));
-        metrics.checkpoints.increment();
         Ok(())
     }
 
@@ -957,7 +983,12 @@ impl Database {
     }
 
     fn sync_cache_metrics(&self) {
-        let cache = self.inner.read().pager.cache_stats();
+        let inner = self.inner.read();
+        let cache = inner.pager.cache_stats();
+        self.metrics.wal_size_bytes.set(inner.wal.size());
+        self.metrics
+            .oldest_snapshot_age_millis
+            .set(inner.versions.oldest_snapshot_age_millis());
         self.metrics.cache_hits.raise_to(cache.hits);
         self.metrics.cache_misses.raise_to(cache.misses);
         self.metrics.cache_resident_pages.set(cache.resident);

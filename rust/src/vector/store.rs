@@ -124,7 +124,7 @@ impl VectorStore {
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
         {
-            std::fs::create_dir_all(parent)?;
+            crate::fsutil::create_dir_all_durable(parent)?;
         }
 
         let file = OpenOptions::new()
@@ -141,6 +141,7 @@ impl VectorStore {
         let (count, capacity) = if len == 0 {
             Self::write_header(&file, dim, metric, 0)?;
             file.sync_all()?;
+            crate::fsutil::try_sync_parent_dir(&path)?;
             (0, 0)
         } else {
             let (stored_dim, stored_metric, stored_count) = Self::read_header(&file)?;

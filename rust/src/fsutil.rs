@@ -88,6 +88,23 @@ pub(crate) fn lock_exclusive(file: &File, path: &Path) -> Result<()> {
     }
 }
 
+/// Creates each missing directory and makes its name durable before use.
+pub(crate) fn create_dir_all_durable(path: &Path) -> std::io::Result<()> {
+    if path.as_os_str().is_empty() || path.is_dir() {
+        return Ok(());
+    }
+    if let Some(parent) = path.parent() {
+        create_dir_all_durable(parent)?;
+    }
+    match std::fs::create_dir(path) {
+        Ok(()) => try_sync_parent_dir(path),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists && path.is_dir() => {
+            try_sync_parent_dir(path)
+        }
+        Err(error) => Err(error),
+    }
+}
+
 /// Makes a rename or file creation in `path`'s directory durable.
 ///
 /// POSIX only guarantees that a directory entry survives power loss once the
@@ -143,7 +160,7 @@ impl StagingDir {
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
-        std::fs::create_dir_all(parent)?;
+        create_dir_all_durable(parent)?;
         loop {
             let sequence = NEXT.fetch_add(1, Ordering::Relaxed);
             let private = parent.join(format!(

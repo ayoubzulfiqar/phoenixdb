@@ -73,6 +73,7 @@ pub struct Transaction {
     pub id: u64,
     /// Snapshot timestamp: versions with `commit_ts <= snapshot` are visible.
     pub snapshot: u64,
+    started: std::time::Instant,
     /// Current state.
     pub state: TxnState,
     /// Uncommitted writes, applied over the snapshot on read.
@@ -88,6 +89,7 @@ impl Transaction {
         Transaction {
             id,
             snapshot,
+            started: std::time::Instant::now(),
             state: TxnState::Active,
             writes: BTreeMap::new(),
             #[cfg(feature = "sql")]
@@ -160,6 +162,16 @@ impl VersionStore {
     #[must_use]
     pub fn active_count(&self) -> usize {
         self.active.len()
+    }
+
+    pub(crate) fn oldest_snapshot_age_millis(&self) -> u64 {
+        self.active
+            .values()
+            .map(|txn| txn.started)
+            .min()
+            .map_or(0, |start| {
+                u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX)
+            })
     }
 
     /// Starts a transaction and registers its snapshot.

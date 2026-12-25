@@ -620,15 +620,18 @@ fn corrupted_wal_frame_does_not_discard_later_commits() {
     let frame_end =
         |at: usize| at + 8 + u32::from_le_bytes(original[at..at + 4].try_into().unwrap()) as usize;
     let middle = frame_end(frame_end(0));
-    let mut damaged = original.clone();
-    damaged[middle + 4] ^= 1;
-    std::fs::write(&wal, &damaged).unwrap();
-
-    assert!(matches!(
-        Database::open(&path, Options::default()),
-        Err(phoenixdb::Error::Corruption(_))
-    ));
-    assert_eq!(std::fs::read(&wal).unwrap(), damaged);
+    let mut bad_checksum = original.clone();
+    bad_checksum[middle + 4] ^= 1;
+    let mut inflated_length = original.clone();
+    inflated_length[middle..middle + 4].copy_from_slice(&(64u32 << 20).to_le_bytes());
+    for damaged in [bad_checksum, inflated_length] {
+        std::fs::write(&wal, &damaged).unwrap();
+        assert!(matches!(
+            Database::open(&path, Options::default()),
+            Err(phoenixdb::Error::Corruption(_))
+        ));
+        assert_eq!(std::fs::read(&wal).unwrap(), damaged);
+    }
     std::fs::write(&wal, original).unwrap();
     let recovered = Database::open(&path, Options::default()).unwrap();
     assert_eq!(recovered.get_auto(b"last").unwrap(), b"committed");
@@ -711,4 +714,27 @@ fn reverse_scan_merges_tree_commits_and_private_writes_across_pages() {
         expected
     );
     assert_eq!(seen[1].1, b"replacement");
+}
+
+#[test]
+fn failed_auto_checkpoint_keeps_commits_and_backs_off() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("checkpoint-failure.pdb");
+    let db = Database::open(
+        &path,
+        Options {
+            checkpoint_bytes: 1,
+            ..Options::default()
+        },
+    )
+    .unwrap();
+    let journal = phoenixdb::Pager::journal_path(&path);
+    std::fs::create_dir(&journal).unwrap();
+    db.put_auto(b"first", b"committed").unwrap();
+    db.put_auto(b"next", b"committed").unwrap();
+    assert_eq!(db.metrics().checkpoint_failures.get(), 1);
+    assert_eq!(db.get_auto(b"next").unwrap(), b"committed");
+    std::fs::remove_dir(&journal).unwrap();
+    db.checkpoint().unwrap();
+    assert_eq!(db.metrics().checkpoints.get(), 1);
 }
