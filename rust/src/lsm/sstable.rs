@@ -205,7 +205,7 @@ impl SSTableWriter {
         {
             std::fs::create_dir_all(parent)?;
         }
-        let file = File::create(&path)?;
+        let file = File::options().write(true).create_new(true).open(&path)?;
         Ok(SSTableWriter {
             path,
             writer: BufWriter::new(file),

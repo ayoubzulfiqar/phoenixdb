@@ -327,8 +327,8 @@ impl LsmEngine {
         let id = self.manifest.allocate_table_id();
         let path = self.table_path(id);
 
+        let mut writer = SSTableWriter::create(&path, mem.distinct_key_count())?;
         let written = (|| -> Result<(TableMeta, SSTable)> {
-            let mut writer = SSTableWriter::create(&path, mem.distinct_key_count())?;
             for (ik, slot) in mem.iter() {
                 writer.append(ik, slot)?;
             }
@@ -447,9 +447,10 @@ impl LsmEngine {
                 }),
         );
         if let Err(e) = self.log.append(&ManifestEdit::Batch(swap)) {
+            // A sync error leaves an uncertain manifest outcome. Recovery
+            // must find the output if the swap record reached stable storage.
             for out in &outputs {
                 self.open_tables.remove(&out.id);
-                let _ = std::fs::remove_file(self.table_path(out.id));
             }
             return Err(e);
         }
