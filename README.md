@@ -148,7 +148,7 @@ Or add it to `pubspec.yaml`:
 
 ```yaml
 dependencies:
-  phoenixdb: ^5.0.0
+  phoenixdb: ^5.0.1
 ```
 
 > **Use `flutter pub`, not `dart pub`.** PhoenixDB is a Flutter FFI plugin, so
