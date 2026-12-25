@@ -163,12 +163,43 @@ pub fn ordering_distance(
                 return 1.0;
             }
             let similarity = dot(query, stored) / denominator;
-            // Guard against similarity drifting outside [-1, 1] from rounding.
+            // Legacy stores may contain finite values large enough to produce
+            // an infinite cached norm. Recompute those pairs in wider precision.
+            if !denominator.is_finite() || !similarity.is_finite() {
+                let wide_norm = |v: &[f32]| wide_dot(v, v).sqrt();
+                let similarity = wide_dot(query, stored) / (wide_norm(query) * wide_norm(stored));
+                return if similarity.is_finite() {
+                    1.0 - similarity.clamp(-1.0, 1.0) as f32
+                } else {
+                    1.0
+                };
+            }
             1.0 - similarity.clamp(-1.0, 1.0)
         }
-        Metric::Euclidean => squared_l2(query, stored),
-        Metric::DotProduct => -dot(query, stored),
+        Metric::Euclidean => {
+            let distance = squared_l2(query, stored);
+            if distance.is_finite() {
+                distance
+            } else {
+                f32::MAX
+            }
+        }
+        Metric::DotProduct => {
+            let distance = -dot(query, stored);
+            if distance.is_finite() {
+                distance
+            } else {
+                (-wide_dot(query, stored)).clamp(-f64::from(f32::MAX), f64::from(f32::MAX)) as f32
+            }
+        }
     }
+}
+
+fn wide_dot(a: &[f32], b: &[f32]) -> f64 {
+    a.iter()
+        .zip(b)
+        .map(|(&a, &b)| f64::from(a) * f64::from(b))
+        .sum()
 }
 
 /// The L2 norm of `v`, used to cache the denominator of the cosine metric.
@@ -682,6 +713,20 @@ mod tests {
                 ((state >> 40) as f32 / 8_388_608.0) - 1.0
             })
             .collect()
+    }
+
+    #[test]
+    fn legacy_extreme_vectors_have_finite_distances() {
+        let largest = [f32::MAX, 0.0];
+        let opposite = [-f32::MAX, 0.0];
+        let normal = [1.0, 0.0];
+        assert_eq!(
+            ordering_distance(Metric::Cosine, &normal, 1.0, &largest, f32::INFINITY),
+            0.0
+        );
+        for metric in [Metric::DotProduct, Metric::Euclidean] {
+            assert!(ordering_distance(metric, &largest, 0.0, &opposite, 0.0).is_finite());
+        }
     }
 
     #[test]

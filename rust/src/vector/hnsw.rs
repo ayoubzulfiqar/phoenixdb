@@ -735,7 +735,8 @@ impl HnswGraph {
         ids: &[u32],
         source: &D,
     ) -> Vec<(u32, f32)> {
-        let mut heap: BinaryHeap<Candidate> = BinaryHeap::with_capacity(k + 1);
+        let mut heap: BinaryHeap<Candidate> =
+            BinaryHeap::with_capacity(k.min(ids.len()).saturating_add(1));
         for &id in ids {
             if id as usize >= self.nodes.len() || source.is_deleted(id) {
                 continue;
@@ -769,7 +770,8 @@ impl HnswGraph {
         source: &D,
         accept: &dyn Fn(u32) -> bool,
     ) -> Vec<(u32, f32)> {
-        let mut heap: BinaryHeap<Candidate> = BinaryHeap::with_capacity(k + 1);
+        let mut heap: BinaryHeap<Candidate> =
+            BinaryHeap::with_capacity(k.min(self.nodes.len()).saturating_add(1));
         for id in 0..self.nodes.len() as u32 {
             if source.is_deleted(id) || !accept(id) {
                 continue;

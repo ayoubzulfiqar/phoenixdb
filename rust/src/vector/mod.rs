@@ -826,34 +826,27 @@ impl VectorEngine {
             return Ok(0);
         }
 
-        // Collect the survivors before touching anything on disk, so a failure
-        // during the scan leaves the original index untouched.
-        let mut survivors: Vec<(String, Vec<f32>, f32)> = Vec::with_capacity(inner.live);
-        for ordinal in 0..inner.store.len() as u32 {
-            if inner.store.is_deleted(ordinal) {
-                continue;
-            }
-            let record = inner.store.record_at(ordinal)?;
-            survivors.push((record.id, record.vector, record.norm));
-        }
-
         let staging = crate::fsutil::StagingDir::beside(&self.path)?;
         let temporary = staging.path().join("compact.pvec");
 
         let mut rebuilt = VectorStore::open(&temporary, self.dim, self.metric)?;
         let mut graph = HnswGraph::new(self.options.hnsw)?;
-        let mut ids = HashMap::with_capacity(survivors.len());
+        let mut ids = HashMap::with_capacity(inner.live);
         let built = (|| -> Result<()> {
-            for (id, vector, norm) in &survivors {
-                let ordinal = rebuilt.append(id, vector, *norm, false)?;
+            for old in 0..inner.store.len() as u32 {
+                if inner.store.is_deleted(old) {
+                    continue;
+                }
+                let record = inner.store.record_at(old)?;
+                let ordinal = rebuilt.append(&record.id, &record.vector, record.norm, false)?;
                 let source = StoreDistances {
                     store: &rebuilt,
                     metric: self.metric,
-                    query: vector,
-                    query_norm: *norm,
+                    query: &record.vector,
+                    query_norm: record.norm,
                 };
                 graph.insert(ordinal, &source)?;
-                ids.insert(id.clone(), ordinal);
+                ids.insert(record.id, ordinal);
             }
             rebuilt.sync()
         })();
@@ -870,8 +863,8 @@ impl VectorEngine {
         }
         inner.store = VectorStore::open(&self.path, self.dim, self.metric)?;
         inner.graph = graph;
+        inner.live = ids.len();
         inner.ids = ids;
-        inner.live = survivors.len();
         crate::fsutil::try_sync_parent_dir(&self.path)?;
         // Snapshot now, so the next open does not rebuild the new graph.
         self.save_locked(&mut inner, None)?;
