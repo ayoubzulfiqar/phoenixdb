@@ -187,6 +187,11 @@ impl Watcher {
         self.shared.signal.notify_all();
     }
 
+    pub(crate) fn close(&self) {
+        self.registry.unsubscribe(self.id);
+        self.shared.close();
+    }
+
     /// Whether the database this watcher belongs to has closed.
     #[must_use]
     pub fn is_closed(&self) -> bool {

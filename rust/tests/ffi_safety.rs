@@ -333,3 +333,21 @@ fn the_sql_capability_flag_matches_the_build() {
     let expected = i32::from(cfg!(feature = "sql"));
     assert_eq!(phoenix_has_sql(), expected);
 }
+
+#[test]
+fn transactions_belong_to_the_handle_and_close_releases_its_snapshot() {
+    let h = Harness::new();
+    let name = CString::new(h._dir.path().join("ffi.pdb").to_str().unwrap()).unwrap();
+    let mut other = ptr::null_mut();
+    let mut txn = 0;
+    // The C string and all out pointers remain live throughout the calls.
+    unsafe {
+        assert_eq!(phoenix_open(name.as_ptr(), 64, &mut other), OK);
+        assert_eq!(phoenix_begin_txn(other, 1, &mut txn), OK);
+        assert_eq!(phoenix_rollback_txn(h.handle, txn), -8);
+        assert_ne!(phoenix_compact(h.handle), OK);
+        assert_eq!(phoenix_close(other), OK);
+        assert_eq!(phoenix_compact(h.handle), OK);
+        assert_eq!(phoenix_close(other), INVALID);
+    }
+}

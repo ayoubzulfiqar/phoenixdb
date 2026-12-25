@@ -462,6 +462,10 @@ impl DocumentWatcher {
         self.inner.dropped()
     }
 
+    pub(crate) fn close(&self) {
+        self.inner.close();
+    }
+
     /// Whether the collection has closed.
     #[must_use]
     pub fn is_closed(&self) -> bool {

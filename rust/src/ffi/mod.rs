@@ -18,6 +18,7 @@
 //! whole C ABI is reachable from one module.
 
 pub mod collection_ffi;
+mod handles;
 pub mod vector_ffi;
 pub mod watch_ffi;
 
@@ -46,50 +47,48 @@ pub use vector_ffi::{
 };
 
 use crate::error::{Error, PhoenixStatus};
-use crate::security::{self, HandleTag, MAX_KEY_LEN, MAX_VALUE_LEN, ct_eq_u64, slice_from_parts};
+use crate::security::{self, MAX_KEY_LEN, MAX_VALUE_LEN, ct_eq_u64, slice_from_parts};
 use crate::{Database, FillFactor, Options};
+use handles::{Handles, Lease};
 use parking_lot::Mutex;
-use std::ops::Bound;
+use std::collections::HashSet;
+use std::ops::{Bound, Deref};
 use std::os::raw::{c_char, c_int};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Weak};
 
 /// Opaque database handle handed to C.
-///
-/// The `tag` is the first field so a stale or foreign pointer is caught by the
-/// constant-time check in [`PhoenixDbHandle::validate`] before `db` is
-/// touched. `db` is one strong reference (`Arc::into_raw`) to an engine that
-/// may be shared with other handles for the same file.
-#[repr(C)]
-pub struct PhoenixDbHandle {
-    tag: HandleTag,
-    db: *const Database,
+pub enum PhoenixDbHandle {}
+
+struct DbState {
+    db: Arc<Database>,
+    txns: Mutex<HashSet<u64>>,
+}
+
+static DB_HANDLES: Handles<DbState> = Handles::new();
+
+impl Deref for DbState {
+    type Target = Database;
+
+    fn deref(&self) -> &Database {
+        &self.db
+    }
+}
+
+impl DbState {
+    fn require_transaction(&self, id: u64) -> Result<(), Error> {
+        if self.txns.lock().contains(&id) {
+            Ok(())
+        } else {
+            Err(Error::TxnNotFound(id))
+        }
+    }
 }
 
 impl PhoenixDbHandle {
-    /// Validates a raw handle pointer and borrows the database.
-    ///
-    /// # Safety
-    /// `handle` must be a pointer previously returned by `phoenix_open` and not
-    /// yet passed to `phoenix_close`.
-    unsafe fn validate<'a>(handle: *mut PhoenixDbHandle) -> Result<&'a Database, Error> {
-        if handle.is_null() {
-            return Err(Error::invalid("null database handle"));
-        }
-        // SAFETY: non-null; the tag is read first and rejects freed memory with
-        // overwhelming probability before `db` is dereferenced.
-        let h = unsafe { &*handle };
-        if !h.tag.is_valid() {
-            return Err(Error::invalid("invalid or already-closed database handle"));
-        }
-        if h.db.is_null() {
-            return Err(Error::Closed);
-        }
-        // SAFETY: `db` came from `Arc::into_raw` in `phoenix_open` and this
-        // handle's strong reference is only released in `phoenix_close`,
-        // which poisons the tag first.
-        Ok(unsafe { &*h.db })
+    fn validate(handle: *const Self) -> Result<Lease<DbState>, Error> {
+        DB_HANDLES.borrow(handle)
     }
 }
 
@@ -367,12 +366,12 @@ pub unsafe extern "C" fn phoenix_open_ex(
             unsafe { *options }.to_options()?
         };
         let db = open_shared(&path, options)?;
-        let handle = Box::new(PhoenixDbHandle {
-            tag: HandleTag::new(),
-            db: Arc::into_raw(db),
-        });
+        let handle = DB_HANDLES.insert(DbState {
+            db,
+            txns: Mutex::new(HashSet::new()),
+        })?;
         // SAFETY: `out_handle` was validated as non-null above.
-        unsafe { *out_handle = Box::into_raw(handle) };
+        unsafe { *out_handle = handle };
         Ok(())
     })
 }
@@ -380,41 +379,23 @@ pub unsafe extern "C" fn phoenix_open_ex(
 /// Closes a database handle, freeing it.
 ///
 /// When this is the last handle to its engine, the engine checkpoints and
-/// releases the file. Passing the same handle twice is detected by the
-/// poisoned tag and reported as `-2` rather than causing a double free.
+/// releases the file. Closing waits for in-flight operations and rolls back
+/// the transactions started on this handle.
 ///
 /// # Safety
 /// `handle` must come from [`phoenix_open`] and must not be used afterwards.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn phoenix_close(handle: *mut PhoenixDbHandle) -> c_int {
     guard(|| {
-        if handle.is_null() {
-            return Err(Error::invalid("null database handle"));
+        let state = DB_HANDLES.remove(handle)?;
+        for txn in state.txns.into_inner() {
+            let _ = state.db.rollback(txn);
         }
-        // SAFETY: non-null; tag verified before any other field is read.
-        let h = unsafe { &mut *handle };
-        if !h.tag.is_valid() {
-            return Err(Error::invalid("invalid or already-closed database handle"));
+        let _registry = REGISTRY.lock();
+        if Arc::strong_count(&state.db) == 1 {
+            state.db.close()?;
         }
-        h.tag.poison(); // reject any concurrent/subsequent use
-        let db_ptr = std::mem::replace(&mut h.db, std::ptr::null());
-        if !db_ptr.is_null() {
-            // SAFETY: created by `Arc::into_raw` in `phoenix_open_ex`; this
-            // handle's reference is released exactly once because the tag is
-            // poisoned before this point.
-            let db = unsafe { Arc::from_raw(db_ptr) };
-            // Drop under the registry lock: if this was the last reference the
-            // engine checkpoints and unlocks the file before any concurrent
-            // open can look for it.
-            let _registry = REGISTRY.lock();
-            drop(db);
-        }
-        // The handle struct itself is deliberately *not* freed: it stays
-        // allocated as a poisoned tombstone. Freeing it would let the
-        // allocator hand the same address to the next open, and a caller's
-        // second close would then read a live handle's tag and release it —
-        // a double free of someone else's handle. A tombstone costs a few
-        // bytes per handle ever opened and makes a double close safe.
+        drop(state.db);
         Ok(())
     })
 }
@@ -439,9 +420,9 @@ pub unsafe extern "C" fn phoenix_begin_txn(
         }
         // SAFETY: validated non-null above.
         unsafe { *out_txn = 0 };
-        // SAFETY: handle validity is the caller's documented obligation.
-        let db = unsafe { PhoenixDbHandle::validate(handle) }?;
+        let db = PhoenixDbHandle::validate(handle)?;
         let id = db.begin(read_only != 0)?;
+        db.txns.lock().insert(id);
         // SAFETY: validated non-null above.
         unsafe { *out_txn = id };
         Ok(())
@@ -455,12 +436,19 @@ pub unsafe extern "C" fn phoenix_begin_txn(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn phoenix_commit_txn(handle: *mut PhoenixDbHandle, txn_id: u64) -> c_int {
     guard(|| {
-        // SAFETY: see `phoenix_begin_txn`.
-        let db = unsafe { PhoenixDbHandle::validate(handle) }?;
+        let db = PhoenixDbHandle::validate(handle)?;
         if ct_eq_u64(txn_id, 0) {
             return Err(Error::invalid("transaction id 0 is never valid"));
         }
-        db.commit(txn_id)
+        db.require_transaction(txn_id)?;
+        let result = db.commit(txn_id);
+        if matches!(
+            result,
+            Ok(()) | Err(Error::Conflict | Error::TxnNotFound(_))
+        ) {
+            db.txns.lock().remove(&txn_id);
+        }
+        result
     })
 }
 
@@ -471,12 +459,14 @@ pub unsafe extern "C" fn phoenix_commit_txn(handle: *mut PhoenixDbHandle, txn_id
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn phoenix_rollback_txn(handle: *mut PhoenixDbHandle, txn_id: u64) -> c_int {
     guard(|| {
-        // SAFETY: see `phoenix_begin_txn`.
-        let db = unsafe { PhoenixDbHandle::validate(handle) }?;
+        let db = PhoenixDbHandle::validate(handle)?;
         if ct_eq_u64(txn_id, 0) {
             return Err(Error::invalid("transaction id 0 is never valid"));
         }
-        db.rollback(txn_id)
+        db.require_transaction(txn_id)?;
+        let result = db.rollback(txn_id);
+        db.txns.lock().remove(&txn_id);
+        result
     })
 }
 
@@ -502,14 +492,14 @@ pub unsafe extern "C" fn phoenix_insert(
     value_len: usize,
 ) -> c_int {
     guard(|| {
-        // SAFETY: see `phoenix_begin_txn`.
-        let db = unsafe { PhoenixDbHandle::validate(handle) }?;
+        let db = PhoenixDbHandle::validate(handle)?;
         security::validate_key_len(key_len)?;
         security::validate_value_len(value_len)?;
         // SAFETY: lengths are bounded above; `slice_from_parts` rejects null.
         let k = unsafe { slice_from_parts(key, key_len, MAX_KEY_LEN) }?;
         // SAFETY: as above for the value buffer.
         let v = unsafe { slice_from_parts(value, value_len, MAX_VALUE_LEN) }?;
+        db.require_transaction(txn_id)?;
         db.insert(txn_id, k, v)
     })
 }
@@ -535,14 +525,14 @@ pub unsafe extern "C" fn phoenix_get(
         }
         // SAFETY: validated non-null; always leave `out` in a defined state.
         unsafe { std::ptr::write(out, PhoenixBuffer::empty()) };
-        // SAFETY: see `phoenix_begin_txn`.
-        let db = unsafe { PhoenixDbHandle::validate(handle) }?;
+        let db = PhoenixDbHandle::validate(handle)?;
         security::validate_key_len(key_len)?;
         // SAFETY: length bounded; null rejected inside.
         let k = unsafe { slice_from_parts(key, key_len, MAX_KEY_LEN) }?;
         let value = if ct_eq_u64(txn_id, 0) {
             db.get_auto(k)?
         } else {
+            db.require_transaction(txn_id)?;
             db.get(txn_id, k)?
         };
         // SAFETY: `out` validated non-null above.
@@ -563,14 +553,14 @@ pub unsafe extern "C" fn phoenix_delete(
     key_len: usize,
 ) -> c_int {
     guard(|| {
-        // SAFETY: see `phoenix_begin_txn`.
-        let db = unsafe { PhoenixDbHandle::validate(handle) }?;
+        let db = PhoenixDbHandle::validate(handle)?;
         security::validate_key_len(key_len)?;
         // SAFETY: length bounded; null rejected inside.
         let k = unsafe { slice_from_parts(key, key_len, MAX_KEY_LEN) }?;
         if ct_eq_u64(txn_id, 0) {
             db.delete_auto(k)
         } else {
+            db.require_transaction(txn_id)?;
             db.delete(txn_id, k)
         }
     })
@@ -589,8 +579,7 @@ pub unsafe extern "C" fn phoenix_put_auto(
     value_len: usize,
 ) -> c_int {
     guard(|| {
-        // SAFETY: see `phoenix_begin_txn`.
-        let db = unsafe { PhoenixDbHandle::validate(handle) }?;
+        let db = PhoenixDbHandle::validate(handle)?;
         security::validate_key_len(key_len)?;
         security::validate_value_len(value_len)?;
         // SAFETY: lengths bounded; null rejected inside.
@@ -672,8 +661,7 @@ pub extern "C" fn phoenix_last_error() -> *mut c_char {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn phoenix_checkpoint(handle: *mut PhoenixDbHandle) -> c_int {
     guard(|| {
-        // SAFETY: see `phoenix_begin_txn`.
-        let db = unsafe { PhoenixDbHandle::validate(handle) }?;
+        let db = PhoenixDbHandle::validate(handle)?;
         db.checkpoint()
     })
 }
@@ -685,8 +673,7 @@ pub unsafe extern "C" fn phoenix_checkpoint(handle: *mut PhoenixDbHandle) -> c_i
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn phoenix_flush(handle: *mut PhoenixDbHandle) -> c_int {
     guard(|| {
-        // SAFETY: see `phoenix_begin_txn`.
-        let db = unsafe { PhoenixDbHandle::validate(handle) }?;
+        let db = PhoenixDbHandle::validate(handle)?;
         db.flush()
     })
 }
@@ -698,8 +685,7 @@ pub unsafe extern "C" fn phoenix_flush(handle: *mut PhoenixDbHandle) -> c_int {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn phoenix_verify(handle: *mut PhoenixDbHandle) -> c_int {
     guard(|| {
-        // SAFETY: see `phoenix_begin_txn`.
-        let db = unsafe { PhoenixDbHandle::validate(handle) }?;
+        let db = PhoenixDbHandle::validate(handle)?;
         db.verify()
     })
 }
@@ -716,8 +702,7 @@ pub unsafe extern "C" fn phoenix_count(handle: *mut PhoenixDbHandle, out_len: *m
         }
         // SAFETY: validated non-null above.
         unsafe { *out_len = 0 };
-        // SAFETY: see `phoenix_begin_txn`.
-        let db = unsafe { PhoenixDbHandle::validate(handle) }?;
+        let db = PhoenixDbHandle::validate(handle)?;
         let n = db.len()?;
         // SAFETY: validated non-null above.
         unsafe { *out_len = n };
@@ -798,8 +783,7 @@ pub unsafe extern "C" fn phoenix_sql_query(
         if sql.is_null() {
             return Err(Error::invalid("sql is null"));
         }
-        // SAFETY: see `phoenix_begin_txn`.
-        let db = unsafe { PhoenixDbHandle::validate(handle) }?;
+        let db = PhoenixDbHandle::validate(handle)?;
         // SAFETY: caller guarantees a NUL-terminated string.
         let text = unsafe { std::ffi::CStr::from_ptr(sql) }
             .to_str()
@@ -807,7 +791,7 @@ pub unsafe extern "C" fn phoenix_sql_query(
 
         #[cfg(feature = "sql")]
         {
-            let result = crate::sql::Executor::new(db).run(text)?;
+            let result = crate::sql::Executor::new(&db).run(text)?;
             let json = crate::sql::executor::result_to_json(&result);
             let c = std::ffi::CString::new(json)
                 .map_err(|_| Error::invalid("result contained an interior NUL"))?;
@@ -858,8 +842,7 @@ pub unsafe extern "C" fn phoenix_sql_query_params(
         if sql.is_null() {
             return Err(Error::invalid("sql is null"));
         }
-        // SAFETY: see `phoenix_begin_txn`.
-        let db = unsafe { PhoenixDbHandle::validate(handle) }?;
+        let db = PhoenixDbHandle::validate(handle)?;
         // SAFETY: caller guarantees a NUL-terminated string.
         let sql_bytes = unsafe { std::ffi::CStr::from_ptr(sql) }.to_bytes();
         if sql_bytes.len() > 16 << 20 {
@@ -884,10 +867,11 @@ pub unsafe extern "C" fn phoenix_sql_query_params(
                 Some(json) => crate::sql::params_from_json(json)?,
                 None => Vec::new(),
             };
-            let executor = crate::sql::Executor::new(db);
+            let executor = crate::sql::Executor::new(&db);
             let result = if ct_eq_u64(txn_id, 0) {
                 executor.run_with(text, &params)?
             } else {
+                db.require_transaction(txn_id)?;
                 executor.run_in(txn_id, text, &params)?
             };
             let json = crate::sql::executor::result_to_json(&result);
@@ -936,8 +920,7 @@ pub unsafe extern "C" fn phoenix_scan_iter(
     callback: PhoenixScanCallback,
 ) -> c_int {
     guard(|| {
-        // SAFETY: see `phoenix_begin_txn`.
-        let db = unsafe { PhoenixDbHandle::validate(handle) }?;
+        let db = PhoenixDbHandle::validate(handle)?;
         let Some(callback) = callback else {
             return Err(Error::invalid("scan callback is null"));
         };
@@ -1024,8 +1007,7 @@ pub unsafe extern "C" fn phoenix_scan_range(
         }
         // SAFETY: validated non-null; always leave `out` in a defined state.
         unsafe { std::ptr::write(out, PhoenixBuffer::empty()) };
-        // SAFETY: see `phoenix_begin_txn`.
-        let db = unsafe { PhoenixDbHandle::validate(handle) }?;
+        let db = PhoenixDbHandle::validate(handle)?;
         // SAFETY: the caller's obligation, checked inside.
         let lo = unsafe { bound_arg(lo, lo_len, lo_mode) }?;
         // SAFETY: as above.
@@ -1040,6 +1022,7 @@ pub unsafe extern "C" fn phoenix_scan_range(
         if ct_eq_u64(txn_id, 0) {
             db.scan_range(lo, hi, &mut emit)?;
         } else {
+            db.require_transaction(txn_id)?;
             db.scan_txn(txn_id, lo, hi, &mut emit)?;
         }
         // SAFETY: `out` validated non-null above.
@@ -1171,8 +1154,7 @@ pub unsafe extern "C" fn phoenix_write_batch(
     ops_len: usize,
 ) -> c_int {
     guard(|| {
-        // SAFETY: see `phoenix_begin_txn`.
-        let db = unsafe { PhoenixDbHandle::validate(handle) }?;
+        let db = PhoenixDbHandle::validate(handle)?;
         // SAFETY: bounded; null rejected for a non-empty batch.
         let bytes = unsafe { slice_from_parts(ops, ops_len, 1 << 30) }?;
         let parsed = parse_batch(bytes)?;
@@ -1207,8 +1189,7 @@ pub unsafe extern "C" fn phoenix_backup(
     path: *const c_char,
 ) -> c_int {
     guard(|| {
-        // SAFETY: see `phoenix_begin_txn`.
-        let db = unsafe { PhoenixDbHandle::validate(handle) }?;
+        let db = PhoenixDbHandle::validate(handle)?;
         // SAFETY: caller guarantees a NUL-terminated string.
         let path = unsafe { path_arg(path, "backup path") }?;
         db.backup(path)
@@ -1226,8 +1207,7 @@ pub unsafe extern "C" fn phoenix_restore(
     path: *const c_char,
 ) -> c_int {
     guard(|| {
-        // SAFETY: see `phoenix_begin_txn`.
-        let db = unsafe { PhoenixDbHandle::validate(handle) }?;
+        let db = PhoenixDbHandle::validate(handle)?;
         // SAFETY: caller guarantees a NUL-terminated string.
         let path = unsafe { path_arg(path, "restore path") }?;
         db.restore(path)
@@ -1277,8 +1257,7 @@ pub unsafe extern "C" fn phoenix_salvage(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn phoenix_compact(handle: *mut PhoenixDbHandle) -> c_int {
     guard(|| {
-        // SAFETY: see `phoenix_begin_txn`.
-        let db = unsafe { PhoenixDbHandle::validate(handle) }?;
+        let db = PhoenixDbHandle::validate(handle)?;
         db.compact()
     })
 }
@@ -1324,8 +1303,7 @@ pub unsafe extern "C" fn phoenix_stats(
         if out.is_null() {
             return Err(Error::invalid("out is null"));
         }
-        // SAFETY: see `phoenix_begin_txn`.
-        let db = unsafe { PhoenixDbHandle::validate(handle) }?;
+        let db = PhoenixDbHandle::validate(handle)?;
         let s = db.stats();
         let stats = PhoenixStats {
             page_count: s.page_count,
@@ -1386,8 +1364,7 @@ pub unsafe extern "C" fn phoenix_check(
         }
         // SAFETY: validated non-null; always leave `out` defined.
         unsafe { std::ptr::write(out, PhoenixTreeReport::default()) };
-        // SAFETY: see `phoenix_begin_txn`.
-        let db = unsafe { PhoenixDbHandle::validate(handle) }?;
+        let db = PhoenixDbHandle::validate(handle)?;
         let r = db.check()?;
         let report = PhoenixTreeReport {
             depth: r.depth,
@@ -1424,8 +1401,7 @@ pub unsafe extern "C" fn phoenix_metrics_text(
         }
         // SAFETY: checked non-null.
         unsafe { *out = std::ptr::null_mut() };
-        // SAFETY: see `phoenix_begin_txn`.
-        let db = unsafe { PhoenixDbHandle::validate(handle) }?;
+        let db = PhoenixDbHandle::validate(handle)?;
         let text = match format {
             0 => db.metrics_report(),
             1 => db.metrics_prometheus(),
@@ -1456,8 +1432,7 @@ pub unsafe extern "C" fn phoenix_metrics_report(
         if out_buf.is_null() && out_len != 0 {
             return Err(Error::invalid("null buffer with non-zero length"));
         }
-        // SAFETY: handle validity is the caller's documented obligation.
-        let db = unsafe { PhoenixDbHandle::validate(handle) }?;
+        let db = PhoenixDbHandle::validate(handle)?;
         let report = db.metrics_report();
         let bytes = report.as_bytes();
         if out_len < bytes.len() + 1 {
@@ -1499,8 +1474,7 @@ pub unsafe extern "C" fn phoenix_set_tracing(
     enabled: c_int,
 ) -> c_int {
     guard(|| {
-        // SAFETY: see `phoenix_begin_txn`.
-        let db = unsafe { PhoenixDbHandle::validate(handle) }?;
+        let db = PhoenixDbHandle::validate(handle)?;
         db.set_tracing(enabled != 0);
         Ok(())
     })
@@ -1523,8 +1497,7 @@ pub unsafe extern "C" fn phoenix_spans_json(
         }
         // SAFETY: checked non-null.
         unsafe { *out = std::ptr::null_mut() };
-        // SAFETY: see `phoenix_begin_txn`.
-        let db = unsafe { PhoenixDbHandle::validate(handle) }?;
+        let db = PhoenixDbHandle::validate(handle)?;
         let mut json = String::from("[");
         for (i, span) in db.spans().iter().enumerate() {
             if i > 0 {

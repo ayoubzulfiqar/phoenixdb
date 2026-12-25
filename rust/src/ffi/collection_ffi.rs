@@ -20,12 +20,12 @@
 //!   plus an optional query vector, and returns a JSON array of hits.
 //! * Documents come back as `{"id", "text"?, "metadata", "vector"?}`.
 
+use super::handles::{Handles, Lease};
 use super::{give_string, guard, path_arg};
 use crate::collection::{
     Collection, CollectionOptions, Document, Filter, ListOptions, SearchRequest,
 };
 use crate::error::Error;
-use crate::security::HandleTag;
 use crate::vector::{HnswParams, Metric};
 use parking_lot::Mutex;
 use serde_json::{Value, json};
@@ -38,13 +38,10 @@ const MAX_JSON_BYTES: usize = 256 << 20;
 /// Most floats accepted in one upsert (1 GiB).
 const MAX_UPSERT_FLOATS: usize = 1 << 28;
 
-/// Opaque collection handle handed to C.
-#[repr(C)]
-pub struct PhoenixCollectionHandle {
-    tag: HandleTag,
-    /// One strong reference (`Arc::into_raw`) to a possibly shared collection.
-    collection: *const Collection,
-}
+/// Opaque handle handed to C.
+pub enum PhoenixCollectionHandle {}
+
+static HANDLES: Handles<Arc<Collection>> = Handles::new();
 
 /// Collections open in this process, by canonical directory; see the
 /// key/value registry in `ffi/mod.rs` for why opens are shared.
@@ -84,30 +81,8 @@ fn open_shared(dir: &Path, options: CollectionOptions) -> Result<Arc<Collection>
 }
 
 impl PhoenixCollectionHandle {
-    /// Validates a raw handle pointer and borrows the collection.
-    ///
-    /// # Safety
-    /// `handle` must come from [`phoenix_collection_open`] and not yet have
-    /// been passed to [`phoenix_collection_close`].
-    pub(super) unsafe fn validate<'a>(
-        handle: *const PhoenixCollectionHandle,
-    ) -> Result<&'a Collection, Error> {
-        if handle.is_null() {
-            return Err(Error::invalid("null collection handle"));
-        }
-        // SAFETY: non-null; the tag is checked before `collection` is read.
-        let h = unsafe { &*handle };
-        if !h.tag.is_valid() {
-            return Err(Error::invalid(
-                "invalid or already-closed collection handle",
-            ));
-        }
-        if h.collection.is_null() {
-            return Err(Error::Closed);
-        }
-        // SAFETY: from `Arc::into_raw`, released only by close, which poisons
-        // the tag first.
-        Ok(unsafe { &*h.collection })
+    pub(super) fn validate(handle: *const Self) -> Result<Lease<Arc<Collection>>, Error> {
+        HANDLES.borrow(handle)
     }
 }
 
@@ -281,12 +256,9 @@ pub unsafe extern "C" fn phoenix_collection_open(
         // SAFETY: as above.
         let options = options_from(unsafe { json_arg(options_json, "options_json") }?.as_ref())?;
         let collection = open_shared(&dir, options)?;
-        let handle = Box::new(PhoenixCollectionHandle {
-            tag: HandleTag::new(),
-            collection: Arc::into_raw(collection),
-        });
+        let handle = HANDLES.insert(collection)?;
         // SAFETY: validated non-null above.
-        unsafe { *out_handle = Box::into_raw(handle) };
+        unsafe { *out_handle = handle };
         Ok(())
     })
 }
@@ -302,29 +274,9 @@ pub unsafe extern "C" fn phoenix_collection_close(handle: *mut PhoenixCollection
         return;
     }
     let _ = guard(|| {
-        // SAFETY: non-null; the tag is verified before any other field.
-        let h = unsafe { &mut *handle };
-        if !h.tag.is_valid() {
-            return Err(Error::invalid(
-                "invalid or already-closed collection handle",
-            ));
-        }
-        h.tag.poison();
-        let ptr = std::mem::replace(&mut h.collection, std::ptr::null());
-        if !ptr.is_null() {
-            // SAFETY: from `Arc::into_raw`, released exactly once (tag
-            // poisoned above). Dropped under the registry lock so a
-            // concurrent open never races the final close for the file lock.
-            let collection = unsafe { Arc::from_raw(ptr) };
-            let _registry = COLLECTION_REGISTRY.lock();
-            drop(collection);
-        }
-        // The handle struct itself is deliberately *not* freed: it stays
-        // allocated as a poisoned tombstone. Freeing it would let the
-        // allocator hand the same address to the next open, and a caller's
-        // second close would then read a live handle's tag and release it —
-        // a double free of someone else's handle. A tombstone costs a few
-        // bytes per handle ever opened and makes a double close safe.
+        let resource = HANDLES.remove(handle)?;
+        let _registry = COLLECTION_REGISTRY.lock();
+        drop(resource);
         Ok(())
     });
 }
@@ -344,7 +296,7 @@ pub unsafe extern "C" fn phoenix_collection_upsert(
 ) -> c_int {
     guard(|| {
         // SAFETY: handle validity is the caller's obligation.
-        let c = unsafe { PhoenixCollectionHandle::validate(handle) }?;
+        let c = PhoenixCollectionHandle::validate(handle)?;
         // SAFETY: caller guarantees a NUL-terminated string.
         let Some(Value::Array(items)) = (unsafe { json_arg(docs_json, "docs_json") })? else {
             return Err(Error::invalid(
@@ -438,7 +390,7 @@ pub unsafe extern "C" fn phoenix_collection_delete(
             unsafe { *out_deleted = 0 };
         }
         // SAFETY: handle validity is the caller's obligation.
-        let c = unsafe { PhoenixCollectionHandle::validate(handle) }?;
+        let c = PhoenixCollectionHandle::validate(handle)?;
         // SAFETY: caller guarantees a NUL-terminated string.
         let Some(Value::Array(items)) = (unsafe { json_arg(ids_json, "ids_json") })? else {
             return Err(Error::invalid("ids_json must be a JSON array of strings"));
@@ -477,7 +429,7 @@ pub unsafe extern "C" fn phoenix_collection_get(
         // SAFETY: checked non-null above.
         unsafe { *out_json = std::ptr::null_mut() };
         // SAFETY: handle validity is the caller's obligation.
-        let c = unsafe { PhoenixCollectionHandle::validate(handle) }?;
+        let c = PhoenixCollectionHandle::validate(handle)?;
         // SAFETY: caller guarantees a NUL-terminated string.
         let id = unsafe { str_arg(id, "id") }?.ok_or_else(|| Error::invalid("id is null"))?;
         let doc = c.get(id, with_vector != 0)?.ok_or(Error::NotFound)?;
@@ -509,7 +461,7 @@ pub unsafe extern "C" fn phoenix_collection_search(
         // SAFETY: checked non-null above.
         unsafe { *out_json = std::ptr::null_mut() };
         // SAFETY: handle validity is the caller's obligation.
-        let c = unsafe { PhoenixCollectionHandle::validate(handle) }?;
+        let c = PhoenixCollectionHandle::validate(handle)?;
         // SAFETY: caller guarantees a NUL-terminated string or null.
         let request =
             unsafe { json_arg(request_json, "request_json") }?.unwrap_or_else(|| json!({}));
@@ -544,7 +496,7 @@ pub unsafe extern "C" fn phoenix_collection_count(
         // SAFETY: checked non-null above.
         unsafe { *out_count = 0 };
         // SAFETY: handle validity is the caller's obligation.
-        let c = unsafe { PhoenixCollectionHandle::validate(handle) }?;
+        let c = PhoenixCollectionHandle::validate(handle)?;
         // SAFETY: caller guarantees a NUL-terminated string or null.
         let filter = filter_from(unsafe { json_arg(filter_json, "filter_json") }?)?;
         let n = c.count(filter.as_ref())?;
@@ -575,7 +527,7 @@ pub unsafe extern "C" fn phoenix_collection_list(
         // SAFETY: checked non-null above.
         unsafe { *out_json = std::ptr::null_mut() };
         // SAFETY: handle validity is the caller's obligation.
-        let c = unsafe { PhoenixCollectionHandle::validate(handle) }?;
+        let c = PhoenixCollectionHandle::validate(handle)?;
         // SAFETY: caller guarantees NUL-terminated strings or null.
         let filter = filter_from(unsafe { json_arg(filter_json, "filter_json") }?)?;
         // SAFETY: as above.
@@ -605,7 +557,7 @@ pub unsafe extern "C" fn phoenix_collection_stats(
         // SAFETY: checked non-null above.
         unsafe { *out_json = std::ptr::null_mut() };
         // SAFETY: handle validity is the caller's obligation.
-        let c = unsafe { PhoenixCollectionHandle::validate(handle) }?;
+        let c = PhoenixCollectionHandle::validate(handle)?;
         let mut stats = serde_json::to_value(c.stats()?)
             .map_err(|e| Error::invalid(format!("serialising stats: {e}")))?;
         stats["metric"] = json!(c.metric().name());
@@ -636,7 +588,7 @@ pub unsafe extern "C" fn phoenix_collection_list_ex(
         // SAFETY: checked non-null above.
         unsafe { *out_json = std::ptr::null_mut() };
         // SAFETY: handle validity is the caller's obligation.
-        let c = unsafe { PhoenixCollectionHandle::validate(handle) }?;
+        let c = PhoenixCollectionHandle::validate(handle)?;
         // SAFETY: caller guarantees NUL-terminated strings or null.
         let filter = filter_from(unsafe { json_arg(filter_json, "filter_json") }?)?;
         // SAFETY: as above.
@@ -670,7 +622,7 @@ pub unsafe extern "C" fn phoenix_collection_verify(
         // SAFETY: checked non-null above.
         unsafe { *out_json = std::ptr::null_mut() };
         // SAFETY: handle validity is the caller's obligation.
-        let c = unsafe { PhoenixCollectionHandle::validate(handle) }?;
+        let c = PhoenixCollectionHandle::validate(handle)?;
         let report = serde_json::to_value(c.verify()?)
             .map_err(|e| Error::invalid(format!("serialising the report: {e}")))?;
         // SAFETY: `out_json` validated above.
@@ -695,7 +647,7 @@ pub unsafe extern "C" fn phoenix_collection_compact(
             unsafe { *out_reclaimed = 0 };
         }
         // SAFETY: handle validity is the caller's obligation.
-        let c = unsafe { PhoenixCollectionHandle::validate(handle) }?;
+        let c = PhoenixCollectionHandle::validate(handle)?;
         let reclaimed = c.compact()?;
         if !out_reclaimed.is_null() {
             // SAFETY: as above.
@@ -717,7 +669,7 @@ pub unsafe extern "C" fn phoenix_collection_backup(
 ) -> c_int {
     guard(|| {
         // SAFETY: handle validity is the caller's obligation.
-        let c = unsafe { PhoenixCollectionHandle::validate(handle) }?;
+        let c = PhoenixCollectionHandle::validate(handle)?;
         // SAFETY: caller guarantees a NUL-terminated string.
         let dir = unsafe { path_arg(dir, "dir") }?;
         c.backup(dir)
@@ -732,7 +684,7 @@ pub unsafe extern "C" fn phoenix_collection_backup(
 pub unsafe extern "C" fn phoenix_collection_flush(handle: *mut PhoenixCollectionHandle) -> c_int {
     guard(|| {
         // SAFETY: handle validity is the caller's obligation.
-        let c = unsafe { PhoenixCollectionHandle::validate(handle) }?;
+        let c = PhoenixCollectionHandle::validate(handle)?;
         c.flush()
     })
 }

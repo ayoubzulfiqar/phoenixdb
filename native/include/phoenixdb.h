@@ -184,55 +184,24 @@ typedef int32_t PhoenixStatus;
 #endif // __cplusplus
 
 /**
- * A collection of documents; see the module docs.
+ * Opaque handle handed to C.
  */
-typedef struct Collection Collection;
-
-/**
- * The embedded database handle.
- *
- * Cloning is intentionally not provided: the FFI layer owns exactly one
- * `Database` per `PhoenixDB*` and frees it in `phoenix_close`. Share it across
- * threads with an `Arc`.
- */
-typedef struct Database Database;
-
-/**
- * A subscription over either raw keys or a collection's documents. Both
- * encode into the same wire format, so one handle type serves both.
- */
-typedef struct Sub Sub;
-
-/**
- * A thread-safe embedded vector index.
- */
-typedef struct VectorEngine VectorEngine;
-
-/**
- * A 64-bit magic tag embedded in every heap object exposed to C.
- *
- * The tag is verified in constant time on every entry point. A mismatch means
- * the pointer is stale (use-after-free), foreign, or corrupted, and the call
- * is rejected with `InvalidArgument` instead of dereferencing further.
- */
-typedef uint64_t HandleTag;
-/**
- * "PHNXDB\0\x01" — chosen to be unlikely in freed or uninitialised memory.
- */
-#define HandleTag_MAGIC 5784959862366666753
+typedef struct PhoenixCollectionHandle PhoenixCollectionHandle;
 
 /**
  * Opaque database handle handed to C.
- *
- * The `tag` is the first field so a stale or foreign pointer is caught by the
- * constant-time check in [`PhoenixDbHandle::validate`] before `db` is
- * touched. `db` is one strong reference (`Arc::into_raw`) to an engine that
- * may be shared with other handles for the same file.
  */
-typedef struct {
-    HandleTag tag;
-    const Database *db;
-} PhoenixDB;
+typedef struct PhoenixDB PhoenixDB;
+
+/**
+ * Opaque handle handed to C.
+ */
+typedef struct PhoenixVectorHandle PhoenixVectorHandle;
+
+/**
+ * Opaque watcher handle handed to C.
+ */
+typedef struct PhoenixWatcher PhoenixWatcher;
 
 /**
  * Engine options accepted by [`phoenix_open_ex`].
@@ -378,43 +347,6 @@ typedef struct {
     uint64_t keys;
 } PhoenixTreeReport;
 
-/**
- * Opaque collection handle handed to C.
- */
-typedef struct {
-    HandleTag tag;
-    /**
-     * One strong reference (`Arc::into_raw`) to a possibly shared collection.
-     */
-    const Collection *collection;
-} PhoenixCollectionHandle;
-
-/**
- * Opaque vector-engine handle handed to C.
- *
- * The `tag` is the first field so a stale or foreign pointer is caught by the
- * constant-time check in [`PhoenixVectorHandle::validate`] before `engine` is
- * touched.
- */
-typedef struct {
-    HandleTag tag;
-    /**
-     * One strong reference (`Arc::into_raw`) to a possibly shared engine.
-     */
-    const VectorEngine *engine;
-} PhoenixVectorHandle;
-
-/**
- * Opaque watcher handle handed to C.
- */
-typedef struct {
-    HandleTag tag;
-    /**
-     * Owned subscription; boxed so the handle is pointer-stable.
-     */
-    Sub *sub;
-} PhoenixWatcher;
-
 #ifdef __cplusplus
 extern "C" {
 #endif // __cplusplus
@@ -457,8 +389,8 @@ int phoenix_open_ex(const char *path, const PhoenixOptions *options, PhoenixDB *
  * Closes a database handle, freeing it.
  *
  * When this is the last handle to its engine, the engine checkpoints and
- * releases the file. Passing the same handle twice is detected by the
- * poisoned tag and reported as `-2` rather than causing a double free.
+ * releases the file. Closing waits for in-flight operations and rolls back
+ * the transactions started on this handle.
  *
  * # Safety
  * `handle` must come from [`phoenix_open`] and must not be used afterwards.
@@ -1007,8 +939,7 @@ int phoenix_vector_init(const char *path, uintptr_t dim, uint8_t metric, uintptr
 /**
  * Saves and destroys a vector index, freeing the handle.
  *
- * Passing the same handle twice is caught by the poisoned tag and ignored,
- * rather than causing a double free. Null is a no-op.
+ * Null and already-closed handles are ignored.
  *
  * # Safety
  * `handle` must come from [`phoenix_vector_init`] and must not be used
@@ -1291,9 +1222,7 @@ int phoenix_watch_is_closed(PhoenixWatcher *handle, int *out_closed);
  * Unsubscribes and frees the handle. Null and already-closed handles are
  * ignored rather than double-freed.
  *
- * A poll in progress on another thread must be returned first with
- * [`phoenix_watch_wake`]; closing under a blocked poll is undefined, exactly
- * as freeing any handle in use is.
+ * Closing wakes an in-flight poll and prevents new polls.
  *
  * # Safety
  * `handle` must come from a `phoenix_*_watch_open` and must not be used

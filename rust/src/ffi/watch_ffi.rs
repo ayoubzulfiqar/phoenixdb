@@ -26,10 +26,10 @@
 //! values), which is distinct from a present but empty value. All integers are
 //! little-endian.
 
+use super::handles::{Handles, Lease};
 use super::{PhoenixBuffer, PhoenixCollectionHandle, PhoenixDbHandle, guard};
 use crate::collection::DocumentWatcher;
 use crate::error::Error;
-use crate::security::HandleTag;
 use crate::watch::{Change, WatchOptions, Watcher};
 use std::os::raw::c_int;
 use std::time::Duration;
@@ -84,6 +84,13 @@ impl Sub {
         }
     }
 
+    fn close(&self) {
+        match self {
+            Sub::Keys(watcher) => watcher.close(),
+            Sub::Documents(watcher) => watcher.close(),
+        }
+    }
+
     fn is_closed(&self) -> bool {
         match self {
             Sub::Keys(w) => w.is_closed(),
@@ -93,41 +100,17 @@ impl Sub {
 }
 
 /// Opaque watcher handle handed to C.
-#[repr(C)]
-pub struct PhoenixWatcher {
-    tag: HandleTag,
-    /// Owned subscription; boxed so the handle is pointer-stable.
-    sub: *mut Sub,
-}
+pub enum PhoenixWatcher {}
+
+static WATCH_HANDLES: Handles<std::sync::Arc<Sub>> = Handles::new();
 
 impl PhoenixWatcher {
-    fn new(sub: Sub) -> *mut PhoenixWatcher {
-        Box::into_raw(Box::new(PhoenixWatcher {
-            tag: HandleTag::new(),
-            sub: Box::into_raw(Box::new(sub)),
-        }))
+    fn new(sub: Sub) -> Result<*mut Self, Error> {
+        WATCH_HANDLES.insert(std::sync::Arc::new(sub))
     }
 
-    /// Validates a raw handle pointer and borrows the subscription.
-    ///
-    /// # Safety
-    /// `handle` must come from a `phoenix_*_watch_open` and not yet have been
-    /// passed to [`phoenix_watch_close`].
-    unsafe fn validate<'a>(handle: *const PhoenixWatcher) -> Result<&'a Sub, Error> {
-        if handle.is_null() {
-            return Err(Error::invalid("null watcher handle"));
-        }
-        // SAFETY: non-null; the tag is read before `watcher` is touched.
-        let h = unsafe { &*handle };
-        if !h.tag.is_valid() {
-            return Err(Error::invalid("invalid or already-closed watcher handle"));
-        }
-        if h.sub.is_null() {
-            return Err(Error::Closed);
-        }
-        // SAFETY: from `Box::into_raw`, freed only by `phoenix_watch_close`,
-        // which poisons the tag first.
-        Ok(unsafe { &*h.sub })
+    fn validate(handle: *const Self) -> Result<Lease<std::sync::Arc<Sub>>, Error> {
+        WATCH_HANDLES.borrow(handle)
     }
 }
 
@@ -190,13 +173,13 @@ pub unsafe extern "C" fn phoenix_watch_open(
         // SAFETY: checked non-null above; always leave the output defined.
         unsafe { *out_watcher = std::ptr::null_mut() };
         // SAFETY: handle validity is the caller's documented obligation.
-        let db = unsafe { PhoenixDbHandle::validate(handle) }?;
+        let db = PhoenixDbHandle::validate(handle)?;
         let options = options(capacity, with_values)?;
         // SAFETY: validated against the length below before any read.
         let prefix = unsafe { crate::security::slice_from_parts(prefix, prefix_len, MAX_PREFIX) }?;
         let watcher = db.watch(prefix, options);
         // SAFETY: `out_watcher` was validated as non-null above.
-        unsafe { *out_watcher = PhoenixWatcher::new(Sub::Keys(watcher)) };
+        unsafe { *out_watcher = PhoenixWatcher::new(Sub::Keys(watcher))? };
         Ok(())
     })
 }
@@ -222,11 +205,11 @@ pub unsafe extern "C" fn phoenix_collection_watch_open(
         // SAFETY: checked non-null above.
         unsafe { *out_watcher = std::ptr::null_mut() };
         // SAFETY: handle validity is the caller's documented obligation.
-        let collection = unsafe { PhoenixCollectionHandle::validate(handle) }?;
+        let collection = PhoenixCollectionHandle::validate(handle)?;
         let options = options(capacity, 0)?;
         let watcher = collection.watch(options);
         // SAFETY: validated non-null above.
-        unsafe { *out_watcher = PhoenixWatcher::new(Sub::Documents(watcher)) };
+        unsafe { *out_watcher = PhoenixWatcher::new(Sub::Documents(watcher))? };
         Ok(())
     })
 }
@@ -263,7 +246,7 @@ pub unsafe extern "C" fn phoenix_watch_poll(
             unsafe { *out_dropped = 0 };
         }
         // SAFETY: handle validity is the caller's documented obligation.
-        let watcher = unsafe { PhoenixWatcher::validate(handle) }?;
+        let watcher = (*PhoenixWatcher::validate(handle)?).clone();
         let changes = watcher.poll(Duration::from_millis(timeout_ms.min(MAX_POLL_MS)));
         if !out_dropped.is_null() {
             // SAFETY: as above.
@@ -287,7 +270,7 @@ pub unsafe extern "C" fn phoenix_watch_poll(
 pub unsafe extern "C" fn phoenix_watch_wake(handle: *mut PhoenixWatcher) -> c_int {
     guard(|| {
         // SAFETY: handle validity is the caller's documented obligation.
-        let watcher = unsafe { PhoenixWatcher::validate(handle) }?;
+        let watcher = PhoenixWatcher::validate(handle)?;
         watcher.wake();
         Ok(())
     })
@@ -309,7 +292,7 @@ pub unsafe extern "C" fn phoenix_watch_is_closed(
         // SAFETY: checked non-null above.
         unsafe { *out_closed = 0 };
         // SAFETY: handle validity is the caller's documented obligation.
-        let watcher = unsafe { PhoenixWatcher::validate(handle) }?;
+        let watcher = PhoenixWatcher::validate(handle)?;
         // SAFETY: as above.
         unsafe { *out_closed = c_int::from(watcher.is_closed()) };
         Ok(())
@@ -319,9 +302,7 @@ pub unsafe extern "C" fn phoenix_watch_is_closed(
 /// Unsubscribes and frees the handle. Null and already-closed handles are
 /// ignored rather than double-freed.
 ///
-/// A poll in progress on another thread must be returned first with
-/// [`phoenix_watch_wake`]; closing under a blocked poll is undefined, exactly
-/// as freeing any handle in use is.
+/// Closing wakes an in-flight poll and prevents new polls.
 ///
 /// # Safety
 /// `handle` must come from a `phoenix_*_watch_open` and must not be used
@@ -333,25 +314,7 @@ pub unsafe extern "C" fn phoenix_watch_close(handle: *mut PhoenixWatcher) {
     }
     // A free path must never unwind into the caller.
     let _ = guard(|| {
-        // SAFETY: non-null; the tag is verified before any other field.
-        let h = unsafe { &mut *handle };
-        if !h.tag.is_valid() {
-            return Err(Error::invalid("invalid or already-closed watcher handle"));
-        }
-        h.tag.poison();
-        let sub = std::mem::replace(&mut h.sub, std::ptr::null_mut());
-        if !sub.is_null() {
-            // SAFETY: from `Box::into_raw` in `PhoenixWatcher::new`, released
-            // exactly once because the tag is poisoned above. Dropping the
-            // subscription unsubscribes it.
-            drop(unsafe { Box::from_raw(sub) });
-        }
-        // The handle struct itself is deliberately *not* freed: it stays
-        // allocated as a poisoned tombstone. Freeing it would let the
-        // allocator hand the same address to the next open, and a caller's
-        // second close would then read a live handle's tag and release it —
-        // a double free of someone else's handle. A tombstone costs a few
-        // bytes per handle ever opened and makes a double close safe.
+        WATCH_HANDLES.remove(handle)?.close();
         Ok(())
     });
 }

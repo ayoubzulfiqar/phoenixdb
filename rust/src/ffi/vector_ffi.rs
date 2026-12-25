@@ -29,8 +29,8 @@
 //! is), but a hostile or buggy caller could pass anything, so
 //! [`slice_from_raw_f32`] verifies alignment before building the slice.
 
+use super::handles::{Handles, Lease};
 use crate::error::{Error, PhoenixStatus};
-use crate::security::HandleTag;
 use crate::vector::{MAX_DIM, MAX_ID_LEN, Metric, VectorEngine, VectorMatch, VectorOptions};
 use parking_lot::Mutex;
 use std::os::raw::{c_char, c_int};
@@ -45,17 +45,10 @@ use std::sync::{Arc, Weak};
 /// invitation to write past them.
 pub const MAX_SEARCH_K: usize = 4096;
 
-/// Opaque vector-engine handle handed to C.
-///
-/// The `tag` is the first field so a stale or foreign pointer is caught by the
-/// constant-time check in [`PhoenixVectorHandle::validate`] before `engine` is
-/// touched.
-#[repr(C)]
-pub struct PhoenixVectorHandle {
-    tag: HandleTag,
-    /// One strong reference (`Arc::into_raw`) to a possibly shared engine.
-    engine: *const VectorEngine,
-}
+/// Opaque handle handed to C.
+pub enum PhoenixVectorHandle {}
+
+static HANDLES: Handles<Arc<VectorEngine>> = Handles::new();
 
 /// Vector engines open in this process, by canonical path.
 ///
@@ -98,30 +91,8 @@ fn open_shared(
 }
 
 impl PhoenixVectorHandle {
-    /// Validates a raw handle pointer and borrows the engine.
-    ///
-    /// # Safety
-    /// `handle` must be a pointer previously returned by
-    /// `phoenix_vector_init` and not yet passed to `phoenix_vector_free`.
-    unsafe fn validate<'a>(handle: *const PhoenixVectorHandle) -> Result<&'a VectorEngine, Error> {
-        if handle.is_null() {
-            return Err(Error::invalid("null vector engine handle"));
-        }
-        // SAFETY: non-null; the tag is read first and rejects freed memory
-        // with overwhelming probability before `engine` is dereferenced.
-        let h = unsafe { &*handle };
-        if !h.tag.is_valid() {
-            return Err(Error::invalid(
-                "invalid or already-freed vector engine handle",
-            ));
-        }
-        if h.engine.is_null() {
-            return Err(Error::Closed);
-        }
-        // SAFETY: `engine` came from `Arc::into_raw` in `phoenix_vector_init`
-        // and this handle's reference is only released in
-        // `phoenix_vector_free`, which poisons the tag first.
-        Ok(unsafe { &*h.engine })
+    fn validate(handle: *const Self) -> Result<Lease<Arc<VectorEngine>>, Error> {
+        HANDLES.borrow(handle)
     }
 }
 
@@ -285,20 +256,16 @@ pub unsafe extern "C" fn phoenix_vector_init(
         };
         let engine = open_shared(&path, dim, metric, options)?;
 
-        let handle = Box::new(PhoenixVectorHandle {
-            tag: HandleTag::new(),
-            engine: Arc::into_raw(engine),
-        });
+        let handle = HANDLES.insert(engine)?;
         // SAFETY: `out_handle` was validated as non-null above.
-        unsafe { *out_handle = Box::into_raw(handle) };
+        unsafe { *out_handle = handle };
         Ok(())
     })
 }
 
 /// Saves and destroys a vector index, freeing the handle.
 ///
-/// Passing the same handle twice is caught by the poisoned tag and ignored,
-/// rather than causing a double free. Null is a no-op.
+/// Null and already-closed handles are ignored.
 ///
 /// # Safety
 /// `handle` must come from [`phoenix_vector_init`] and must not be used
@@ -312,30 +279,9 @@ pub unsafe extern "C" fn phoenix_vector_free(handle: *mut PhoenixVectorHandle) {
     // and the status is deliberately discarded: there is nothing a caller
     // could do about a failure here.
     let _ = guard(|| {
-        // SAFETY: non-null; the tag is verified before any other field is read.
-        let h = unsafe { &mut *handle };
-        if !h.tag.is_valid() {
-            return Err(Error::invalid(
-                "invalid or already-freed vector engine handle",
-            ));
-        }
-        h.tag.poison(); // reject any concurrent or subsequent use
-        let engine_ptr = std::mem::replace(&mut h.engine, std::ptr::null());
-        if !engine_ptr.is_null() {
-            // SAFETY: created by `Arc::into_raw` in `phoenix_vector_init`, and
-            // released exactly once because the tag is poisoned above. The
-            // last reference's `Drop` saves the snapshot — under the registry
-            // lock, so a concurrent init never races it for the file lock.
-            let engine = unsafe { Arc::from_raw(engine_ptr) };
-            let _registry = VECTOR_REGISTRY.lock();
-            drop(engine);
-        }
-        // The handle struct itself is deliberately *not* freed: it stays
-        // allocated as a poisoned tombstone. Freeing it would let the
-        // allocator hand the same address to the next open, and a caller's
-        // second close would then read a live handle's tag and release it —
-        // a double free of someone else's handle. A tombstone costs a few
-        // bytes per handle ever opened and makes a double close safe.
+        let resource = HANDLES.remove(handle)?;
+        let _registry = VECTOR_REGISTRY.lock();
+        drop(resource);
         Ok(())
     });
 }
@@ -364,7 +310,7 @@ pub unsafe extern "C" fn phoenix_vector_insert(
 ) -> c_int {
     guard(|| {
         // SAFETY: handle validity is the caller's documented obligation.
-        let engine = unsafe { PhoenixVectorHandle::validate(handle) }?;
+        let engine = PhoenixVectorHandle::validate(handle)?;
         // SAFETY: caller guarantees a NUL-terminated string.
         let id = unsafe { id_from_raw(id) }?;
         // SAFETY: length and alignment are checked inside before any read.
@@ -429,7 +375,7 @@ pub unsafe extern "C" fn phoenix_vector_search(
         }
 
         // SAFETY: see `phoenix_vector_insert`.
-        let engine = unsafe { PhoenixVectorHandle::validate(handle) }?;
+        let engine = PhoenixVectorHandle::validate(handle)?;
         // SAFETY: length and alignment are checked inside before any read.
         let query = unsafe { slice_from_raw_f32(query_ptr, query_len) }?;
 
@@ -496,7 +442,7 @@ pub unsafe extern "C" fn phoenix_vector_insert_batch(
             return Err(Error::invalid("ids is null"));
         }
         // SAFETY: see `phoenix_vector_insert`.
-        let engine = unsafe { PhoenixVectorHandle::validate(handle) }?;
+        let engine = PhoenixVectorHandle::validate(handle)?;
         if dim != engine.dim() {
             return Err(Error::invalid(format!(
                 "vectors have {dim} dimension(s), index expects {}",
@@ -597,7 +543,7 @@ pub unsafe extern "C" fn phoenix_vector_search_ids(
             return Err(Error::invalid("too many ids"));
         }
         // SAFETY: see `phoenix_vector_insert`.
-        let engine = unsafe { PhoenixVectorHandle::validate(handle) }?;
+        let engine = PhoenixVectorHandle::validate(handle)?;
         // SAFETY: length and alignment are checked inside before any read.
         let query = unsafe { slice_from_raw_f32(query_ptr, query_len) }?;
         let mut names: Vec<&str> = Vec::with_capacity(n_ids);
@@ -656,7 +602,7 @@ pub unsafe extern "C" fn phoenix_vector_search_batch(
             return Err(Error::invalid(format!("k must be in 1..={MAX_SEARCH_K}")));
         }
         // SAFETY: see `phoenix_vector_insert`.
-        let engine = unsafe { PhoenixVectorHandle::validate(handle) }?;
+        let engine = PhoenixVectorHandle::validate(handle)?;
         if dim != engine.dim() {
             return Err(Error::invalid(format!(
                 "queries have {dim} dimension(s), index expects {}",
@@ -706,7 +652,7 @@ pub unsafe extern "C" fn phoenix_vector_get(
             return Err(Error::invalid("out_vec is null"));
         }
         // SAFETY: see `phoenix_vector_insert`.
-        let engine = unsafe { PhoenixVectorHandle::validate(handle) }?;
+        let engine = PhoenixVectorHandle::validate(handle)?;
         if out_len != engine.dim() {
             return Err(Error::invalid(format!(
                 "out_len is {out_len}, index dimensionality is {}",
@@ -735,7 +681,7 @@ pub unsafe extern "C" fn phoenix_vector_remove(
 ) -> c_int {
     guard(|| {
         // SAFETY: see `phoenix_vector_insert`.
-        let engine = unsafe { PhoenixVectorHandle::validate(handle) }?;
+        let engine = PhoenixVectorHandle::validate(handle)?;
         // SAFETY: caller guarantees a NUL-terminated string.
         let id = unsafe { id_from_raw(id) }?;
         engine.remove(id)
@@ -759,7 +705,7 @@ pub unsafe extern "C" fn phoenix_vector_contains(
         // SAFETY: validated non-null above.
         unsafe { *out_present = 0 };
         // SAFETY: see `phoenix_vector_insert`.
-        let engine = unsafe { PhoenixVectorHandle::validate(handle) }?;
+        let engine = PhoenixVectorHandle::validate(handle)?;
         // SAFETY: caller guarantees a NUL-terminated string.
         let id = unsafe { id_from_raw(id) }?;
         // SAFETY: validated non-null above.
@@ -788,7 +734,7 @@ pub unsafe extern "C" fn phoenix_vector_save(
 ) -> c_int {
     guard(|| {
         // SAFETY: see `phoenix_vector_insert`.
-        let engine = unsafe { PhoenixVectorHandle::validate(handle) }?;
+        let engine = PhoenixVectorHandle::validate(handle)?;
         if path.is_null() {
             return engine.save(None);
         }
@@ -806,7 +752,7 @@ pub unsafe extern "C" fn phoenix_vector_save(
 pub unsafe extern "C" fn phoenix_vector_flush(handle: *mut PhoenixVectorHandle) -> c_int {
     guard(|| {
         // SAFETY: see `phoenix_vector_insert`.
-        let engine = unsafe { PhoenixVectorHandle::validate(handle) }?;
+        let engine = PhoenixVectorHandle::validate(handle)?;
         engine.flush()
     })
 }
@@ -827,7 +773,7 @@ pub unsafe extern "C" fn phoenix_vector_compact(
             unsafe { *out_reclaimed = 0 };
         }
         // SAFETY: see `phoenix_vector_insert`.
-        let engine = unsafe { PhoenixVectorHandle::validate(handle) }?;
+        let engine = PhoenixVectorHandle::validate(handle)?;
         let reclaimed = engine.compact()?;
         if !out_reclaimed.is_null() {
             // SAFETY: checked non-null above.
@@ -857,7 +803,7 @@ pub unsafe extern "C" fn phoenix_vector_count(
         // SAFETY: validated non-null above.
         unsafe { *out_len = 0 };
         // SAFETY: see `phoenix_vector_insert`.
-        let engine = unsafe { PhoenixVectorHandle::validate(handle) }?;
+        let engine = PhoenixVectorHandle::validate(handle)?;
         // SAFETY: validated non-null above.
         unsafe { *out_len = engine.len() };
         Ok(())
@@ -880,7 +826,7 @@ pub unsafe extern "C" fn phoenix_vector_dim(
         // SAFETY: validated non-null above.
         unsafe { *out_dim = 0 };
         // SAFETY: see `phoenix_vector_insert`.
-        let engine = unsafe { PhoenixVectorHandle::validate(handle) }?;
+        let engine = PhoenixVectorHandle::validate(handle)?;
         // SAFETY: validated non-null above.
         unsafe { *out_dim = engine.dim() };
         Ok(())
@@ -902,7 +848,7 @@ pub unsafe extern "C" fn phoenix_vector_stats(
 ) -> c_int {
     guard(|| {
         // SAFETY: see `phoenix_vector_insert`.
-        let engine = unsafe { PhoenixVectorHandle::validate(handle) }?;
+        let engine = PhoenixVectorHandle::validate(handle)?;
         let stats = engine.stats();
         // SAFETY: each pointer is checked non-null immediately before its
         // single write.
