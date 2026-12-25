@@ -282,6 +282,8 @@ struct SelectSpec<'s> {
     offset: usize,
 }
 
+type KeyedRow = (Vec<u8>, Row);
+
 /// One statement's execution context.
 struct Ctx<'a> {
     db: &'a Database,
@@ -365,7 +367,7 @@ impl Ctx<'_> {
     }
 
     /// Every row of `table`, in insertion order.
-    fn scan_rows(&self, table: &str) -> Result<Vec<(Vec<u8>, Row)>> {
+    fn scan_rows(&self, table: &str) -> Result<Vec<KeyedRow>> {
         let mut out = Vec::new();
         for (key, value) in self.scan_prefix(&row_prefix(table))? {
             // A key under our prefix that is not a valid row key means the
@@ -532,7 +534,7 @@ impl Ctx<'_> {
         }
         let condition = self.compile_filter(&schema, filter)?;
         self.ensure_pk_index(&schema)?;
-        let matched: Vec<(Vec<u8>, Row)> = self
+        let matched: Vec<KeyedRow> = self
             .candidate_rows(&schema, filter)?
             .into_iter()
             .filter(|(_, row)| {
@@ -723,11 +725,7 @@ impl Ctx<'_> {
 
     /// Rows that can match `filter`: one index lookup for `pk = value`, a
     /// scan of the table otherwise.
-    fn candidate_rows(
-        &self,
-        schema: &TableSchema,
-        filter: Option<&Expr>,
-    ) -> Result<Vec<(Vec<u8>, Row)>> {
+    fn candidate_rows(&self, schema: &TableSchema, filter: Option<&Expr>) -> Result<Vec<KeyedRow>> {
         match self.index_candidates(schema, filter)? {
             Some(rows) => Ok(rows),
             None => self.scan_rows(&schema.name),
@@ -738,7 +736,7 @@ impl Ctx<'_> {
         &self,
         schema: &TableSchema,
         filter: Option<&Expr>,
-    ) -> Result<Option<Vec<(Vec<u8>, Row)>>> {
+    ) -> Result<Option<Vec<KeyedRow>>> {
         if let (Some(pk), Some(Expr::Compare { left, op, right })) = (schema.primary_key, filter)
             && *op == ComparisonOp::Eq
             && self.pk_index_ready(&schema.name)?
@@ -1203,7 +1201,7 @@ impl AggState {
                     Cell::Float(self.int_sum as f64 + self.float_sum)
                 } else {
                     i64::try_from(self.int_sum)
-                        .map_or_else(|_| Cell::Float(self.int_sum as f64), Cell::Integer)
+                        .map_or(Cell::Float(self.int_sum as f64), Cell::Integer)
                 }
             }
             AggFunc::Avg => Cell::Float((self.int_sum as f64 + self.float_sum) / self.count as f64),

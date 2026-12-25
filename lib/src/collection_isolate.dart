@@ -222,7 +222,7 @@ class AsyncPhoenixCollection implements AtomicDocumentStore {
   int get dimensions => _dimensions;
 
   /// Whether [close] has run (or the worker died).
-  bool get isClosed => _worker.isClosed;
+  bool get isClosed => _closing || _worker.isClosed;
 
   Future<Object?> _send(_Request r) async {
     if (_watchers.isNotEmpty) {

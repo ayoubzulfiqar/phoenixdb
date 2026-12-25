@@ -273,7 +273,7 @@ class AsyncPhoenixDB {
   }
 
   /// Whether [close] has already run (or the worker died).
-  bool get isClosed => _worker.isClosed;
+  bool get isClosed => _closing || _worker.isClosed;
 
   Future<Object?> _send(_Request request) async {
     if (_watchers.isNotEmpty) {

@@ -354,6 +354,8 @@ pub struct Hit {
 /// Collection statistics.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct CollectionStats {
+    /// Whether writes in the active engine sync the document WAL.
+    pub sync_on_write: bool,
     /// Documents stored.
     pub documents: u64,
     /// Whether the BM25 text index is maintained. Reported because an
@@ -1139,6 +1141,7 @@ impl Collection {
         let _ = self.db.rollback(txn);
         let c = c?;
         Ok(CollectionStats {
+            sync_on_write: self.db.stats().sync_on_commit,
             documents: c.docs,
             text_index: self.config.text_index,
             text_documents: c.text_docs,

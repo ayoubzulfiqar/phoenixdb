@@ -12,7 +12,7 @@ use std::path::PathBuf;
 
 use phoenixdb::btree::{BTree, FillFactor};
 use phoenixdb::page::PageType;
-use phoenixdb::{Error, Options, Pager};
+use phoenixdb::{Database, Error, Options, Pager, wal::Wal};
 
 const EXIT_OK: i32 = 0;
 const EXIT_CORRUPTION: i32 = 1;
@@ -30,6 +30,20 @@ fn verify(path: PathBuf) -> Result<i32, Error> {
     let pager = Pager::open(&path, Options::default().cache_pages)?;
     let meta = pager.meta();
     let page_count = meta.page_count;
+    match Wal::recover(&Database::wal_path(&path)) {
+        Ok(recovery) if recovery.truncated_bytes > 0 => {
+            eprintln!(
+                "WAL has {} bytes of an incomplete final frame",
+                recovery.truncated_bytes
+            );
+        }
+        Ok(_) => {}
+        Err(Error::Corruption(message)) => {
+            eprintln!("WAL integrity check failed: {message}");
+            return Ok(EXIT_CORRUPTION);
+        }
+        Err(error) => return Err(error),
+    }
 
     let mut corrupted = 0u32;
     for id in 0..page_count {

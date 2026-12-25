@@ -62,12 +62,13 @@ void main() {
       expect(b.abiVersion(), kExpectedAbiVersion);
     });
 
-    test('the expected ABI version is 5', () {
+    test('the expected ABI version is 6', () {
       // Kept in lockstep with tests/ffi_safety.rs. Bumped 2 -> 3 when the
       // `phoenix_vector_*` k-NN surface was added, 3 -> 4 for open_ex, range
       // scans, batches, backup, stats, check and tracing, and 4 -> 5 for
-      // document collections and change notifications.
-      expect(kExpectedAbiVersion, 5);
+      // document collections and change notifications. ABI 6 adds atomic
+      // collection replacement and reports the effective sync settings.
+      expect(kExpectedAbiVersion, 6);
     });
 
     test('limits are positive and ordered', () {

@@ -206,6 +206,9 @@ class WriteBatch {
 
 /// Runtime statistics of an open database.
 class PhoenixStats {
+  /// Whether the shared engine syncs its WAL on every commit.
+  final bool syncOnCommit;
+
   /// Pages allocated in the file.
   final int pageCount;
 
@@ -232,6 +235,7 @@ class PhoenixStats {
 
   /// Creates a statistics snapshot.
   const PhoenixStats({
+    this.syncOnCommit = true,
     required this.pageCount,
     required this.activeTransactions,
     required this.pendingKeys,

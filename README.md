@@ -51,6 +51,11 @@ through them yet. They are usable directly from Rust; they do **not** change how
 
 Key and value length validation from `security` *is* enforced on every FFI call.
 
+When an existing native handle already owns the path in the current process,
+the new handle shares the active engine's durability options. Read
+`db.stats().syncOnCommit` or `collection.stats().syncOnWrite` to see the
+setting actually in use.
+
 ### Feature flags
 
 The default build stays small for Flutter — it pulls in no heavy dependencies.
@@ -63,7 +68,7 @@ phoenixdb = { version = "4.1", features = ["sql", "encryption"] }
 | Flag | Adds |
 | --- | --- |
 | `sql` | SQL lexer, parser, and executor |
-| `encryption` | AES-256-GCM encryption at rest |
+| `encryption` | Compiles standalone AES-256-GCM helpers. Database files, journals, the WAL and vectors still use their existing on-disk formats. |
 | `json` | No-op, kept for compatibility (JSON support is always compiled in) |
 | `metrics` | Prometheus exposition of the metrics registry |
 | `full` | Everything above |

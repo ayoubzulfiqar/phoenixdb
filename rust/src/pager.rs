@@ -77,6 +77,8 @@ pub struct Pager {
     meta: MetaData,
     /// Meta changed since the last flush.
     meta_dirty: bool,
+    journal_pending: bool,
+    replacement_pending: bool,
     pool: std::sync::Arc<crate::page_pool::PagePool>,
     hits: AtomicU64,
     misses: AtomicU64,
@@ -112,6 +114,8 @@ impl Pager {
             dirty: HashMap::new(),
             meta: MetaData::default(),
             meta_dirty: false,
+            journal_pending: false,
+            replacement_pending: false,
             pool: std::sync::Arc::new(crate::page_pool::PagePool::default()),
             hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
@@ -223,6 +227,7 @@ impl Pager {
     /// corrupt bytes never reach the B+Tree code. Takes `&self`: concurrent
     /// readers only contend on the cache mutex, briefly.
     pub fn read_page(&self, page_id: u32) -> Result<Page> {
+        self.ensure_readable()?;
         if let Some(p) = self.dirty.get(&page_id) {
             self.hits.fetch_add(1, Ordering::Relaxed);
             return Ok(p.clone());
@@ -256,6 +261,15 @@ impl Pager {
         }
         self.cache.lock().put(page_id, page.clone());
         Ok(page)
+    }
+
+    pub(crate) fn ensure_readable(&self) -> Result<()> {
+        if self.replacement_pending {
+            return Err(Error::Io(std::io::Error::other(
+                "database replacement incomplete; reopen to recover its journal",
+            )));
+        }
+        Ok(())
     }
 
     /// Stages a page for the next flush.
@@ -339,6 +353,14 @@ impl Pager {
     /// [`Pager::discard_dirty`]) is possible; the file itself holds either the
     /// previous flush or — once the journal reached the disk — this one.
     pub fn flush(&mut self) -> Result<()> {
+        self.ensure_readable()?;
+        if self.journal_pending {
+            // Finish any partially applied checkpoint before replacing the
+            // journal that makes its page writes recoverable.
+            recover_journal(&self.file, &self.journal_path)?;
+            self.refresh_map()?;
+            self.journal_pending = false;
+        }
         if self.dirty.is_empty() && !self.meta_dirty {
             return Ok(());
         }
@@ -354,6 +376,7 @@ impl Pager {
         let target_pages = self.file_pages.max(max_id + 1);
 
         self.write_journal(&pages, target_pages)?;
+        self.journal_pending = true;
         self.ensure_file_pages(target_pages)?;
         for page in &pages {
             write_at(
@@ -364,6 +387,7 @@ impl Pager {
         }
         self.file.sync_all()?;
         self.clear_journal()?;
+        self.journal_pending = false;
 
         self.dirty.clear();
         self.meta_dirty = false;
@@ -442,6 +466,7 @@ impl Pager {
     }
 
     pub(crate) fn replace_from(&mut self, source: &Self, minimum: MetaData) -> Result<()> {
+        self.flush()?;
         let src_file = &source.file;
         let len = src_file.metadata()?.len();
         if len == 0 || len % PAGE_SIZE as u64 != 0 {
@@ -511,13 +536,15 @@ impl Pager {
         drop(journal);
         crate::fsutil::try_sync_parent_dir(&self.journal_path)?;
 
-        // Unmap before a possible shrink: touching a mapping past EOF faults.
+        // Unmap before a possible shrink. If installing the durable journal
+        // fails, the engine must reopen rather than continue with old state.
+        self.replacement_pending = true;
         self.map = Mmap::empty();
         self.dirty.clear();
         self.cache.lock().clear();
-        let applied = recover_journal(&self.file, &self.journal_path);
+        recover_journal(&self.file, &self.journal_path)?;
         self.refresh_map()?;
-        applied?;
+        self.replacement_pending = false;
         self.meta = self.read_page(0)?.read_meta()?;
         self.meta_dirty = false;
         Ok(())

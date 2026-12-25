@@ -347,6 +347,9 @@ class SearchHit {
 
 /// Collection statistics.
 class CollectionStats {
+  /// Whether the shared collection syncs the document WAL on each write.
+  final bool syncOnWrite;
+
   /// Documents stored.
   final int documents;
 
@@ -373,6 +376,7 @@ class CollectionStats {
 
   /// Creates a statistics snapshot.
   const CollectionStats({
+    this.syncOnWrite = true,
     required this.documents,
     required this.textDocuments,
     required this.vectors,
@@ -390,6 +394,7 @@ class CollectionStats {
     metric: j['metric'] is String ? j['metric']! as String : 'unknown',
     repaired: _int(j, 'repaired'),
     textIndex: j['text_index'] == true,
+    syncOnWrite: j['sync_on_write'] == true,
   );
 
   @override

@@ -566,6 +566,7 @@ class PhoenixDatabase implements Finalizable {
         treeTimestamp: s.treeTs,
         cacheHits: s.cacheHits,
         cacheMisses: s.cacheMisses,
+        syncOnCommit: s.syncOnCommit != 0,
       );
     } finally {
       calloc.free(out);

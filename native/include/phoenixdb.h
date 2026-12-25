@@ -272,9 +272,9 @@ typedef struct {
      */
     uint32_t page_count;
     /**
-     * Reserved; always zero.
+     * 1 when the active engine syncs each commit to disk.
      */
-    uint32_t reserved;
+    uint32_t sync_on_commit;
     /**
      * Live transactions.
      */

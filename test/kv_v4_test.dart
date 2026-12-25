@@ -259,6 +259,13 @@ void main() {
         fast.insert(k('a'), v('1'));
         expect(fast.spans().any((s) => s.name == 'commit'), isTrue);
         expect(fast.metricsReport(), contains('fsyncs=0'));
+        expect(fast.stats().syncOnCommit, isFalse);
+        final shared = PhoenixDatabase.open('${dir.path}/fast.pdb');
+        try {
+          expect(shared.stats().syncOnCommit, isFalse);
+        } finally {
+          shared.close();
+        }
       } finally {
         fast.close();
       }

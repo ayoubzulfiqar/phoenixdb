@@ -37,11 +37,10 @@ sql = []
 # Prometheus-format metrics export. The metrics registry itself is always
 # compiled in (it is dependency-free); this flag only adds the exposition
 # format.
-metrics = ["dep:prometheus"]
+metrics = []
 
-# Background compaction scheduler + async runtime. Kept off by default so an
-# embedded build has no runtime threads it did not ask for.
-async-runtime = ["dep:tokio"]
+# Reserved for compatibility. The database owns no async runtime.
+async-runtime = []
 
 # Convenience: everything that builds without a C toolchain.
 full = ["encryption", "json", "sql", "metrics", "async-runtime"]
@@ -76,14 +75,6 @@ aes-gcm = { version = "0.10", optional = true, default-features = false, feature
     "alloc",
 ] }
 serde_json = "1"
-prometheus = { version = "0.13", optional = true, default-features = false }
-tokio = { version = "1", optional = true, default-features = false, features = [
-    "rt",
-    "rt-multi-thread",
-    "sync",
-    "time",
-] }
-
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",

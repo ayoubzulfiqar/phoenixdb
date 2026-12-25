@@ -382,7 +382,7 @@ final class PhoenixStatsStruct extends Struct {
 
   /// Reserved.
   @Uint32()
-  external int reserved;
+  external int syncOnCommit;
 
   /// Live transactions.
   @Uint64()
@@ -574,12 +574,9 @@ typedef SpansJsonDart =
 
 /// ABI version this Dart package was written against.
 ///
-/// 3 (PhoenixDB 2.1) added the `phoenix_vector_*` k-NN surface; 4 (4.0) adds
-/// `phoenix_open_ex`, range/prefix scans, write batches, backup/restore/
-/// compact, stats, the structural check, metrics text and tracing. Each bump
-/// is additive, but the guard is exact, so a stale native library is reported
-/// at load time rather than as a missing-symbol crash on first use.
-const int kExpectedAbiVersion = 5;
+/// ABI 6 adds atomic collection replacement and effective durability
+/// settings in the statistics response. The loader requires an exact match.
+const int kExpectedAbiVersion = 6;
 
 /// Thrown when the native library cannot be located or is incompatible.
 class PhoenixLoadException implements Exception {

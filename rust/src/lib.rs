@@ -118,6 +118,8 @@ impl Default for Options {
 /// Runtime statistics, useful for tests and diagnostics.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Stats {
+    /// Whether commits in the active engine sync the WAL before returning.
+    pub sync_on_commit: bool,
     /// Pages allocated in the file.
     pub page_count: u32,
     /// Live transactions.
@@ -432,6 +434,7 @@ impl Database {
     pub fn commit(&self, txn_id: u64) -> Result<()> {
         let _timer = Timer::start(&self.metrics.txn_commit_latency);
         let mut inner = self.inner.write();
+        inner.pager.ensure_readable()?;
         let mut span = self.tracing_enabled().then(|| {
             self.tracer
                 .span("commit")
@@ -664,6 +667,9 @@ impl Database {
             ..
         } = inner;
         wal.ensure_writable()?;
+        // A failed prior flush still has merged pages in the pager. Secure
+        // them before beginning a separate merge which could be discarded.
+        pager.flush()?;
         let durable_meta = pager.meta();
         if let Err(e) = versions.merge_into_tree(tree, pager, watermark) {
             // The version store is untouched (two-phase merge); drop the
@@ -922,6 +928,7 @@ impl Database {
         let cache = inner.pager.cache_stats();
         let meta = inner.pager.meta();
         Stats {
+            sync_on_commit: self.options.sync_on_commit,
             page_count: meta.page_count,
             active_txns: inner.versions.active_count(),
             pending_keys: inner.versions.pending_keys(),

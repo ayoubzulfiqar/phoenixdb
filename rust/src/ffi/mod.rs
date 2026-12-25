@@ -722,7 +722,7 @@ pub unsafe extern "C" fn phoenix_count(handle: *mut PhoenixDbHandle, out_len: *m
 ///   keeps its signature.
 #[unsafe(no_mangle)]
 pub extern "C" fn phoenix_abi_version() -> u32 {
-    5
+    6
 }
 
 /// Whether this build includes the vector search engine.
@@ -1272,8 +1272,8 @@ pub unsafe extern "C" fn phoenix_compact(handle: *mut PhoenixDbHandle) -> c_int 
 pub struct PhoenixStats {
     /// Pages allocated in the file.
     pub page_count: u32,
-    /// Reserved; always zero.
-    pub reserved: u32,
+    /// 1 when the active engine syncs each commit to disk.
+    pub sync_on_commit: u32,
     /// Live transactions.
     pub active_txns: u64,
     /// Keys with versions not yet merged into the tree.
@@ -1307,7 +1307,7 @@ pub unsafe extern "C" fn phoenix_stats(
         let s = db.stats();
         let stats = PhoenixStats {
             page_count: s.page_count,
-            reserved: 0,
+            sync_on_commit: u32::from(s.sync_on_commit),
             active_txns: s.active_txns as u64,
             pending_keys: s.pending_keys as u64,
             wal_bytes: s.wal_bytes,
