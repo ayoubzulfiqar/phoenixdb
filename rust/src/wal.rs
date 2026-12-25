@@ -34,7 +34,7 @@ use crate::error::{Error, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions};
-use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
+use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 /// Refuse to allocate for a frame larger than this (guards a corrupt length).
@@ -164,7 +164,7 @@ pub struct Recovery {
     pub max_txn_id: u64,
     /// Highest commit timestamp observed.
     pub max_commit_ts: u64,
-    /// Frames discarded because of a torn or corrupt tail.
+    /// Bytes discarded because the final frame was incomplete.
     pub truncated_bytes: u64,
     /// Length of the intact prefix of the log: where the next frame belongs.
     pub valid_bytes: u64,
@@ -175,8 +175,7 @@ pub struct Recovery {
 /// Append-only write-ahead log.
 pub struct Wal {
     path: PathBuf,
-    /// `None` only transiently inside [`Wal::reset`] while the log file is
-    /// being swapped; every public method sees `Some`.
+    /// Absent during a file swap or after an uncertain write until reopen.
     writer: Option<BufWriter<File>>,
     /// Bytes currently in the log (intact prefix plus everything appended).
     bytes_written: u64,
@@ -196,6 +195,7 @@ impl Wal {
             .create(true)
             .truncate(false)
             .open(path)?;
+        crate::fsutil::try_sync_parent_dir(path)?;
         let len = file.metadata()?.len();
         let mut writer = BufWriter::new(file);
         writer.seek(SeekFrom::End(0))?;
@@ -229,7 +229,38 @@ impl Wal {
     }
 
     fn writer(&mut self) -> Result<&mut BufWriter<File>> {
-        self.writer.as_mut().ok_or(Error::Closed)
+        self.writer.as_mut().ok_or_else(Self::unavailable)
+    }
+
+    fn unavailable() -> Error {
+        Error::Io(std::io::Error::other(
+            "WAL writer unavailable; reopen the database",
+        ))
+    }
+
+    pub(crate) fn ensure_writable(&self) -> Result<()> {
+        self.writer
+            .as_ref()
+            .map(|_| ())
+            .ok_or_else(Self::unavailable)
+    }
+
+    fn invalidate_writer(&mut self) {
+        if let Some(writer) = self.writer.take() {
+            // Discard pending bytes without BufWriter's implicit flush on drop.
+            let _ = writer.into_parts();
+        }
+    }
+
+    fn write_to_log(
+        &mut self,
+        write: impl FnOnce(&mut BufWriter<File>) -> std::io::Result<()>,
+    ) -> Result<()> {
+        let result = write(self.writer()?);
+        if result.is_err() {
+            self.invalidate_writer();
+        }
+        Ok(result?)
     }
 
     /// Current log sequence number (records appended, continuing from
@@ -277,10 +308,11 @@ impl Wal {
             )));
         }
         let crc = crc32fast::hash(payload);
-        let writer = self.writer()?;
-        writer.write_all(&(payload.len() as u32).to_le_bytes())?;
-        writer.write_all(&crc.to_le_bytes())?;
-        writer.write_all(payload)?;
+        self.write_to_log(|writer| {
+            writer.write_all(&(payload.len() as u32).to_le_bytes())?;
+            writer.write_all(&crc.to_le_bytes())?;
+            writer.write_all(payload)
+        })?;
         let framed = 8 + payload.len() as u64;
         self.bytes_written += framed;
         self.appended += framed;
@@ -316,8 +348,9 @@ impl Wal {
     /// only handed to the operating system: they survive a crash of the host
     /// process but may be lost if the machine itself goes down.
     ///
-    /// If an append fails midway the log holds writes without a `Commit`,
-    /// which recovery ignores, so a failed call never half-commits.
+    /// An I/O failure disables further writes until reopen. A sync failure
+    /// after appending the commit record leaves the outcome uncertain until
+    /// recovery resolves it.
     pub fn log_commit<'a>(
         &mut self,
         txn_id: u64,
@@ -335,16 +368,17 @@ impl Wal {
         if sync {
             self.sync()?;
         } else {
-            self.writer()?.flush()?;
+            self.write_to_log(Write::flush)?;
         }
         Ok(lsn)
     }
 
     /// Flushes user-space buffers and calls `sync_data`.
     pub fn sync(&mut self) -> Result<()> {
-        let writer = self.writer()?;
-        writer.flush()?;
-        writer.get_ref().sync_data()?;
+        self.write_to_log(|writer| {
+            writer.flush()?;
+            writer.get_ref().sync_data()
+        })?;
         self.syncs += 1;
         Ok(())
     }
@@ -368,12 +402,14 @@ impl Wal {
     /// `fsync`ed and atomically renamed over the old one, so a crash leaves
     /// either log intact and recovery never misses a committed write.
     pub fn reset(&mut self, tree_ts: u64, retained: &[RetainedCommit]) -> Result<()> {
-        self.writer()?.flush()?;
+        self.write_to_log(Write::flush)?;
         if retained.is_empty() {
-            let file = self.writer()?.get_mut();
-            file.set_len(0)?;
-            file.seek(SeekFrom::Start(0))?;
-            file.sync_all()?;
+            self.write_to_log(|writer| {
+                let file = writer.get_mut();
+                file.set_len(0)?;
+                file.seek(SeekFrom::Start(0))?;
+                file.sync_all()
+            })?;
             self.bytes_written = 0;
             self.append_ref(&WalRecordRef::Checkpoint { tree_ts })?;
             return self.sync();
@@ -441,7 +477,10 @@ impl Wal {
             let _ = std::fs::remove_file(&tmp_path);
             return Err(Error::Io(e));
         }
-        crate::fsutil::sync_parent_dir(&self.path);
+        if let Err(e) = crate::fsutil::try_sync_parent_dir(&self.path) {
+            self.invalidate_writer();
+            return Err(e.into());
+        }
         self.lsn = fresh.lsn;
         self.syncs += fresh.syncs;
         self.appended += fresh.appended;
@@ -450,110 +489,79 @@ impl Wal {
 
     /// Scans the log and returns the redo set for committed transactions.
     ///
-    /// A torn tail (partial frame or bad CRC at the end) is truncated rather
-    /// than reported as an error: that is the expected state after a crash.
+    /// An incomplete final frame is recoverable. An invalid frame header
+    /// or a complete frame failing validation is reported as corruption.
     pub fn recover(path: &Path) -> Result<Recovery> {
         let mut recovery = Recovery::default();
-        let mut file = match File::open(path) {
+        let file = match File::open(path) {
             Ok(f) => f,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(recovery),
             Err(e) => return Err(Error::Io(e)),
         };
         let total = file.metadata()?.len();
-        if total == 0 {
-            return Ok(recovery);
-        }
-        let mut bytes = Vec::with_capacity(total as usize);
-        file.read_to_end(&mut bytes)?;
+        let mut input = BufReader::new(file);
+        let mut payload = Vec::new();
+        let mut commits = HashMap::new();
+        let mut rolled_back = HashSet::new();
+        let mut per_txn: HashMap<u64, Vec<RecoveredOp>> = HashMap::new();
 
-        let mut cursor = 0usize;
-        let mut records: Vec<WalRecord> = Vec::new();
-        let mut good_bytes = 0usize;
-
-        while cursor + 8 <= bytes.len() {
-            let len = u32::from_le_bytes([
-                bytes[cursor],
-                bytes[cursor + 1],
-                bytes[cursor + 2],
-                bytes[cursor + 3],
-            ]);
-            let crc = u32::from_le_bytes([
-                bytes[cursor + 4],
-                bytes[cursor + 5],
-                bytes[cursor + 6],
-                bytes[cursor + 7],
-            ]);
+        while total - recovery.valid_bytes >= 8 {
+            let offset = recovery.valid_bytes;
+            let mut header = [0; 8];
+            input.read_exact(&mut header)?;
+            let len = u32::from_le_bytes(header[..4].try_into().expect("frame length"));
+            let crc = u32::from_le_bytes(header[4..].try_into().expect("frame CRC"));
+            let corrupt =
+                |detail| Error::corrupt(format!("WAL frame at offset {offset}: {detail}"));
             if len == 0 || len > MAX_RECORD_BYTES {
-                break; // corrupt length: stop, treat the rest as torn
+                return Err(corrupt("invalid frame length"));
             }
-            let start = cursor + 8;
-            let end = match start.checked_add(len as usize) {
-                Some(e) if e <= bytes.len() => e,
-                _ => break, // truncated tail
-            };
-            let payload = &bytes[start..end];
-            if crc32fast::hash(payload) != crc {
-                break; // torn or corrupted frame
+            if u64::from(len) > total - offset - 8 {
+                break;
             }
-            match bincode::deserialize::<WalRecord>(payload) {
-                Ok(rec) => records.push(rec),
-                Err(_) => break,
+            payload.resize(len as usize, 0);
+            input.read_exact(&mut payload)?;
+            if crc32fast::hash(&payload) != crc {
+                return Err(corrupt("checksum mismatch"));
             }
-            cursor = end;
-            good_bytes = end;
-        }
-        recovery.truncated_bytes = total - good_bytes as u64;
-        recovery.valid_bytes = good_bytes as u64;
-
-        // Pass 1: which transactions committed, and when?
-        let mut commits: HashMap<u64, u64> = HashMap::new();
-        let mut rolled_back: HashSet<u64> = HashSet::new();
-        for rec in &records {
-            match rec {
+            let record: WalRecord =
+                bincode::deserialize(&payload).map_err(|_| corrupt("invalid record"))?;
+            recovery.valid_bytes += 8 + u64::from(len);
+            if let Some(id) = record.txn_id() {
+                recovery.max_txn_id = recovery.max_txn_id.max(id);
+            }
+            match record {
+                WalRecord::Begin { .. } => {}
+                WalRecord::Insert { txn_id, key, value } => {
+                    per_txn
+                        .entry(txn_id)
+                        .or_default()
+                        .push(RecoveredOp::Insert(key, value));
+                }
+                WalRecord::Delete { txn_id, key } => {
+                    per_txn
+                        .entry(txn_id)
+                        .or_default()
+                        .push(RecoveredOp::Delete(key));
+                }
                 WalRecord::Commit { txn_id, commit_ts } => {
-                    commits.insert(*txn_id, *commit_ts);
-                    recovery.max_commit_ts = recovery.max_commit_ts.max(*commit_ts);
+                    commits.insert(txn_id, commit_ts);
+                    recovery.max_commit_ts = recovery.max_commit_ts.max(commit_ts);
                 }
                 WalRecord::Rollback { txn_id } => {
-                    rolled_back.insert(*txn_id);
+                    rolled_back.insert(txn_id);
+                    per_txn.remove(&txn_id);
                 }
                 WalRecord::Checkpoint { tree_ts } => {
                     recovery.checkpoint_ts =
-                        Some(recovery.checkpoint_ts.map_or(*tree_ts, |t| t.max(*tree_ts)));
+                        Some(recovery.checkpoint_ts.map_or(tree_ts, |t| t.max(tree_ts)));
                 }
-                _ => {}
-            }
-            if let Some(id) = rec.txn_id() {
-                recovery.max_txn_id = recovery.max_txn_id.max(id);
             }
         }
-
-        // Pass 2: collect the ops of committed transactions in log order.
-        let mut per_txn: HashMap<u64, Vec<RecoveredOp>> = HashMap::new();
-        for rec in &records {
-            match rec {
-                WalRecord::Insert { txn_id, key, value } => {
-                    if commits.contains_key(txn_id) && !rolled_back.contains(txn_id) {
-                        per_txn
-                            .entry(*txn_id)
-                            .or_default()
-                            .push(RecoveredOp::Insert(key.clone(), value.clone()));
-                    }
-                }
-                WalRecord::Delete { txn_id, key }
-                    if commits.contains_key(txn_id) && !rolled_back.contains(txn_id) =>
-                {
-                    per_txn
-                        .entry(*txn_id)
-                        .or_default()
-                        .push(RecoveredOp::Delete(key.clone()));
-                }
-                _ => {}
-            }
-        }
-
-        let mut committed: Vec<(u64, Vec<RecoveredOp>)> = per_txn
+        recovery.truncated_bytes = total - recovery.valid_bytes;
+        let mut committed: Vec<_> = per_txn
             .into_iter()
+            .filter(|(txn, _)| !rolled_back.contains(txn))
             .filter_map(|(txn, ops)| commits.get(&txn).map(|ts| (*ts, ops)))
             .collect();
         // Replay in commit order so last-writer-wins matches the live engine.
@@ -660,7 +668,7 @@ mod tests {
     }
 
     #[test]
-    fn bad_crc_stops_replay_at_that_frame() {
+    fn bad_crc_in_a_complete_frame_is_corruption() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("w.log");
         {
@@ -679,9 +687,7 @@ mod tests {
             f.write_all(&[0xFF]).unwrap();
             f.sync_all().unwrap();
         }
-        let rec = Wal::recover(&path).unwrap();
-        assert!(rec.committed.is_empty());
-        assert!(rec.truncated_bytes > 0);
+        assert!(matches!(Wal::recover(&path), Err(Error::Corruption(_))));
     }
 
     #[test]

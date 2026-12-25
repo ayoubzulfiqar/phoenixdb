@@ -94,21 +94,21 @@ pub(crate) fn lock_exclusive(file: &File, path: &Path) -> Result<()> {
 /// Android filesystems) cannot open a directory for syncing, and the rename
 /// is still atomic there.
 pub(crate) fn sync_parent_dir(path: &Path) {
+    let _ = try_sync_parent_dir(path);
+}
+
+/// Syncs the parent when directory syncing is supported by the platform.
+pub(crate) fn try_sync_parent_dir(path: &Path) -> std::io::Result<()> {
     #[cfg(unix)]
-    {
-        if let Some(dir) = path.parent() {
-            let dir = if dir.as_os_str().is_empty() {
-                Path::new(".")
-            } else {
-                dir
-            };
-            if let Ok(d) = File::open(dir) {
-                let _ = d.sync_all();
-            }
-        }
+    if let Some(dir) = path.parent() {
+        let dir = if dir.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            dir
+        };
+        File::open(dir)?.sync_all()?;
     }
     #[cfg(not(unix))]
-    {
-        let _ = path;
-    }
+    let _ = path;
+    Ok(())
 }

@@ -604,3 +604,32 @@ fn random_workload_with_crashes_matches_a_model() {
     }
     assert!(keys(&db).len() == model.len());
 }
+
+#[test]
+fn corrupted_wal_frame_does_not_discard_later_commits() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db.pdb");
+    let db = Database::open(&path, Options::default()).unwrap();
+    db.put_auto(b"first", b"committed").unwrap();
+    db.put_auto(b"middle", b"committed").unwrap();
+    db.put_auto(b"last", b"committed").unwrap();
+    db.simulate_crash();
+
+    let wal = Database::wal_path(&path);
+    let original = std::fs::read(&wal).unwrap();
+    let frame_end =
+        |at: usize| at + 8 + u32::from_le_bytes(original[at..at + 4].try_into().unwrap()) as usize;
+    let middle = frame_end(frame_end(0));
+    let mut damaged = original.clone();
+    damaged[middle + 4] ^= 1;
+    std::fs::write(&wal, &damaged).unwrap();
+
+    assert!(matches!(
+        Database::open(&path, Options::default()),
+        Err(phoenixdb::Error::Corruption(_))
+    ));
+    assert_eq!(std::fs::read(&wal).unwrap(), damaged);
+    std::fs::write(&wal, original).unwrap();
+    let recovered = Database::open(&path, Options::default()).unwrap();
+    assert_eq!(recovered.get_auto(b"last").unwrap(), b"committed");
+}

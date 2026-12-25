@@ -611,6 +611,7 @@ impl Database {
             wal,
             ..
         } = inner;
+        wal.ensure_writable()?;
         let durable_meta = pager.meta();
         if let Err(e) = versions.merge_into_tree(tree, pager, watermark) {
             // The version store is untouched (two-phase merge); drop the
