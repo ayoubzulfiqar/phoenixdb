@@ -1,0 +1,18 @@
+# PhoenixDB
+
+> PhoenixDB is an embedded database for Dart and Flutter with a Rust storage engine. It provides ACID key/value transactions, SQL, HNSW vector search, and hybrid document search using BM25 and metadata filters.
+
+Install the `phoenixdb` package from pub.dev. The main Dart entry point is `package:phoenixdb/phoenixdb.dart`. Use `package:phoenixdb/ai.dart` for embedding, retrieval, and chat integrations. Storage and search run locally. Hosted embedding and chat providers need network access. The native package supports Android, iOS, macOS, Linux, and Windows. PhoenixDB has its own database file format and SQL dialect.
+
+## Documentation
+
+- [Package and platform information](https://pub.dev/packages/phoenixdb): Published versions, install commands, and API links.
+- [Dart API reference](https://pub.dev/documentation/phoenixdb/latest/): Classes and methods for the published package.
+- [README](https://raw.githubusercontent.com/ayoubzulfiqar/phoenixdb/main/README.md): Quick start, platform requirements, architecture, examples, and limits.
+- [Changelog](https://raw.githubusercontent.com/ayoubzulfiqar/phoenixdb/main/CHANGELOG.md): Version history and upgrade notes.
+
+## Runnable examples
+
+- [Key/value storage](https://github.com/ayoubzulfiqar/phoenixdb/blob/main/example/example.dart): Synchronous and asynchronous CRUD and transactions.
+- [Vector search](https://github.com/ayoubzulfiqar/phoenixdb/blob/main/example/vector_example.dart): Store vectors and query by similarity.
+- [RAG](https://github.com/ayoubzulfiqar/phoenixdb/blob/main/example/rag_example.dart): Build a retrieval pipeline and return source citations.

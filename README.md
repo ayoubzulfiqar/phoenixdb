@@ -3,14 +3,13 @@
        alt="PhoenixDB" width="640">
 </p>
 
-<h1 align="center">PhoenixDB</h1>
+# PhoenixDB — embedded database for Dart and Flutter
 
-<p align="center">
-  An ACID-compliant embedded database engine written in <b>Rust</b> and exposed
-  to Dart/Flutter through a zero-overhead <code>dart:ffi</code> layer. Use it as
-  a key/value store, as typed preferences, through a small SQL front end, or as
-  an on-device vector database with hybrid search, RAG and LLM clients.
-</p>
+PhoenixDB is an open-source, in-process database for Dart and Flutter. Its Rust
+engine provides ACID key/value transactions, typed preferences, a compact SQL
+dialect, and on-device vector search. Document collections combine HNSW vector
+similarity, BM25 keyword search, and JSON metadata filters for local search and
+retrieval-augmented generation (RAG).
 
 <p align="center">
   <a href="https://pub.dev/packages/phoenixdb"><img src="https://img.shields.io/pub/v/phoenixdb" alt="pub package"></a>
@@ -19,12 +18,81 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-BSD--3--Clause-green" alt="License"></a>
 </p>
 
+[Install](#installation) · [Platform support](#platform-support) · [Dart API reference](https://pub.dev/documentation/phoenixdb/latest/) · [Examples](#usage) · [Changelog](CHANGELOG.md)
+
+## Installation
+
+Use Dart 3.12.2 or newer within the Dart 3 series. For a Flutter app, use a
+Flutter SDK that bundles a compatible Dart version.
+
+```bash
+# Flutter app
+flutter pub add phoenixdb
+
+# Standalone Dart app
+dart pub add phoenixdb
+```
+
+## Quick start
+
+Open a local file, write a value, and read it back. `AsyncPhoenixDB` runs the
+database operations on a worker isolate.
+
+```dart
+import 'package:phoenixdb/phoenixdb.dart';
+
+Future<void> main() async {
+  final db = await AsyncPhoenixDB.open('data.pdb');
+  try {
+    await db.insert(utf8Key('welcome'), utf8Value('Hello, PhoenixDB'));
+    final value = await db.get(utf8Key('welcome'));
+    print(utf8Decode(value!));
+  } finally {
+    await db.close();
+  }
+}
+```
+
+In a Flutter app, resolve `data.pdb` under an app-writable directory.
+
+## Use cases
+
+| If you need | Start with |
+| --- | --- |
+| Offline app state, a local cache, or typed settings | [Key/value storage](#usage) and [preferences](#preferences) |
+| SQL queries over local records | [SQL support and dialect](#sql) |
+| Semantic similarity over existing embeddings | [HNSW vector search](#vector-search) |
+| Keyword and vector search over documents | [Document collections and hybrid search](#document-collections-and-hybrid-search) |
+| Retrieval with source citations for an assistant | [RAG, embeddings, and LLM clients](#ai-toolkit-rag-embeddings-and-llm-clients) |
+
+## Frequently asked questions
+
+### Does PhoenixDB work offline?
+
+The database, SQL, and search over stored embeddings run locally without a
+database server or network connection. An AI workflow that calls a hosted
+embedding or chat provider needs network access. For a fully local workflow,
+use precomputed embeddings or provide a local `Embedder` and `ChatModel`.
+
+### Can I use PhoenixDB with standalone Dart or Flutter Web?
+
+Standalone Dart apps can use the native libraries shipped for supported desktop
+targets. Flutter apps can use PhoenixDB on Android, iOS, macOS, Linux, and
+Windows. Flutter Web is outside the supported platform set because this
+package uses `dart:ffi` and `dart:io`.
+
+### Can I open a SQLite database or use the full SQLite SQL dialect?
+
+PhoenixDB uses its own file format and a smaller SQL dialect. SQLite database
+files require data export and import before they can be used with PhoenixDB.
+See the [SQL section](#sql) for supported statements.
+
 ## Features
 
 | Pillar | Implementation |
 | --- | --- |
 | **Index** | B+Tree, 4 KiB slotted pages, configurable fill factors (min 50%, max 100%) |
-| **Integrity** | CRC32 on every page, verified on every read; corruption returns `Err`, never bad data |
+| **Integrity** | CRC32 page checksums and explicit verification and salvage tools |
 | **Persistence** | `mmap` for zero-copy reads + write-ahead log with `fsync`/`sync_all` at commit |
 | **Concurrency** | MVCC snapshot isolation — many concurrent readers, single writer via `parking_lot::RwLock` |
 | **Transactions** | `Begin` / `Insert` / `Delete` / `Commit` / `Rollback` WAL records with crash recovery |
@@ -61,8 +129,10 @@ setting actually in use.
 The default build stays small for Flutter — it pulls in no heavy dependencies.
 Opt into what you need:
 
+For a Rust application, depend on the `rust/` crate from a local checkout:
+
 ```toml
-phoenixdb = { version = "5.0", features = ["sql", "encryption"] }
+phoenixdb = { path = "../phoenixdb/rust", features = ["sql"] }
 ```
 
 | Flag | Adds |
@@ -76,7 +146,7 @@ phoenixdb = { version = "5.0", features = ["sql", "encryption"] }
 ## Architecture
 
 ```
-  Dart (dart:ffi)  ->  ffi.rs (C ABI, validation)  ->  Database
+  Dart (dart:ffi)  ->  ffi/mod.rs (C ABI)  ->  Database
                                                           |
                                        +------------------+------------------+
                                        |                  |                  |
@@ -106,102 +176,24 @@ downward from byte 4096.
 
 ## Platform support
 
-| Platform | Supported | Prebuilt binary ships | Rust needed to build your app |
-| --- | --- | --- | --- |
-| **Android** — arm64-v8a, armeabi-v7a, x86_64, x86 | ✅ | ✅ | No |
-| **iOS** — device + simulator | ✅ | ❌ | **Yes** (+ Xcode) |
-| **macOS** — Apple silicon + Intel | ✅ | ❌ | **Yes** (+ Xcode) |
-| **Linux** — x86_64, aarch64 | ✅ | ❌ | **Yes** |
-| **Windows** — x86_64 | ✅ | ❌ | **Yes** |
-| **Web** | ❌ | — | — |
-
-**Web is not supported and cannot be.** The engine is native code reached over
-`dart:ffi`, which does not exist in a browser, and the browser has no
-filesystem for a durable page store. A web build fails to compile rather than
-degrading at runtime.
-
-Android is the one platform that needs nothing extra: the NDK cross-compiles
-cleanly from any host, so the four ABIs ship prebuilt and the Gradle plugin
-packages them into your APK/AAB. Every other platform compiles the engine from
-source during your app build — Apple platforms because linking needs an Xcode
-SDK and code signing that only exist on a developer's Mac, desktop because the
-prebuilt libraries in `native/` target the *host* rather than your app bundle.
-
-Install the toolchain once on any machine that builds for iOS, macOS, Linux, or
-Windows:
-
-```bash
-curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh   # or rustup.rs on Windows
-```
-
-For plain Dart (no Flutter), the prebuilt libraries in `native/<triple>/` are
-used directly and no Rust toolchain is required — see
-[Plain Dart](#plain-dart-non-flutter).
-
-## Installation
-
-```bash
-flutter pub add phoenixdb
-```
-
-Or add it to `pubspec.yaml`:
-
-```yaml
-dependencies:
-  phoenixdb: ^5.0.1
-```
-
-> **Use `flutter pub`, not `dart pub`.** PhoenixDB is a Flutter FFI plugin, so
-> its pubspec declares `flutter.plugin.platforms`. pub only accepts that key
-> alongside a `flutter:` SDK bound, and that bound makes standalone `dart pub`
-> refuse the package:
->
-> ```
-> Because phoenixdb requires the Flutter SDK, version solving failed.
-> ```
->
-> This is a packaging rule, not a code dependency — nothing under `lib/`
-> imports `package:flutter`. Flutter bundles a Dart SDK, so a pure Dart CLI or
-> server works fine: resolve with `flutter pub get`, then run it with `dart run`
-> as usual.
-
-### How the native library is delivered
-
-PhoenixDB is an FFI plugin, so the engine ships as a native artifact rather
-than Dart source. What happens per platform:
-
-| Platform | Delivery | Built when |
+| Platform | Flutter app builds | Prebuilt library in the pub.dev package |
 | --- | --- | --- |
-| Android | Prebuilt `.so` in `android/src/main/jniLibs/<abi>/`, packaged into your APK/AAB | Shipped prebuilt |
-| iOS | Static archive compiled by `rust/build-apple.sh`, linked into the app binary | `flutter build ios` |
-| macOS | Universal static archive (arm64 + x86_64) | `flutter build macos` |
-| Linux | `cargo build` driven by CMake, bundled next to the executable | `flutter build linux` |
-| Windows | `cargo build` driven by CMake, DLL bundled with the app | `flutter build windows` |
+| Android (arm64-v8a, armeabi-v7a, x86_64, x86) | Gradle bundles the shipped libraries | Four Android `.so` files |
+| iOS (device and simulator) | Xcode and Rust build and link a static library | Built from source |
+| macOS (Apple silicon and Intel) | Xcode and Rust build and link a static library | Two `.dylib` files for standalone Dart |
+| Linux (x86_64, aarch64) | CMake builds and bundles the Rust library | Two GNU/Linux `.so` files for standalone Dart |
+| Windows (x86_64) | CMake builds and bundles the Rust DLL | A Windows MSVC `.dll` for standalone Dart |
 
-Android ships prebuilt because the NDK cross-compiles cleanly from any host.
-Apple platforms build from source at app-build time because linking requires
-an Xcode SDK and code signing that only exist on the developer's Mac.
-
-**Flutter apps need no extra setup** — the platform folders are wired up
-automatically. Building for iOS/macOS/Linux/Windows additionally requires a
-Rust toolchain on the build machine:
-
-```bash
-curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
-```
+Install [Rust with rustup](https://rustup.rs/) on machines that build Flutter
+apps for iOS, macOS, Linux, or Windows. The native integration builds the
+library as part of the Flutter build.
 
 ### Plain Dart (non-Flutter)
 
-There is no app bundle to carry the library, so build it once and leave it
-where the loader can find it:
-
-```bash
-git clone https://github.com/ayoubzulfiqar/phoenixdb && cd phoenixdb
-./build.sh                    # installs into native/
-```
-
-The loader searches `native/<target-triple>/`, then `native/`, then
-`rust/target/{release,debug}/`. You can also point at it explicitly:
+On supported desktop targets, `dart run` loads the prebuilt native library
+from the installed pub.dev package. For a source checkout or a custom build,
+run `./build.sh` on Linux or macOS, or `./build.ps1` on Windows. The loader
+can also use an explicit path:
 
 ```dart
 final db = PhoenixDatabase.open('data.pdb', libraryPath: '/opt/lib/libphoenixdb.so');
@@ -257,12 +249,11 @@ back to the flat `native/` layout:
 | `aarch64-unknown-linux-gnu` | `libphoenixdb.so` | ELF 64-bit ARM aarch64 |
 | `x86_64-apple-darwin` | `libphoenixdb.dylib` | Mach-O 64-bit x86_64 |
 | `aarch64-apple-darwin` | `libphoenixdb.dylib` | Mach-O 64-bit arm64 |
-| `x86_64-pc-windows-gnu` | `phoenixdb.dll` | PE32+ x86-64 |
+| `x86_64-pc-windows-msvc` | `phoenixdb.dll` | PE32+ x86-64 |
 
-All five export the same 19-function C ABI. Binaries are build output and are
-not tracked in git — run `./build.sh --all` to regenerate them.
-
-The C header is regenerated into `native/include/phoenixdb.h` on every build.
+The five shared libraries in the pub.dev package implement native ABI 6,
+defined in the [C header](native/include/phoenixdb.h). Run `./build.sh --all`
+to build desktop libraries from a source checkout.
 
 ## Usage
 
@@ -633,8 +624,8 @@ db.setTraceListener((event) => print(event));
 * **FFI guardrails** — every entry point validates pointer non-nullness and
   length limits (key ≤ 1 MiB, value ≤ 10 MiB) *before* any dereference, and
   returns `-2` for violations.
-* **Handle tagging** — each handle carries a magic tag checked in constant time,
-  so use-after-free and foreign pointers are rejected instead of dereferenced.
+* **Opaque handles** — native handle registries reject closed or unknown IDs.
+  Closing a database handle releases its outstanding transactions.
 * **Constant-time comparison** — `security::ct_eq` / `ct_eq_u64` fold differences
   with bitwise XOR masking, with no early exit for equal-length inputs.
 * **Panic containment** — every FFI body runs inside `catch_unwind`; a panic

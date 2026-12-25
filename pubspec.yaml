@@ -5,9 +5,8 @@ name: phoenixdb
 #   python -c "import yaml;print(len(yaml.safe_load(open('pubspec.yaml'))['description']))"
 # The CI `pubspec description length` step enforces this on every push.
 description: >-
-  ACID-compliant embedded database for Dart and Flutter, written in Rust with
-  dart:ffi: MVCC key/value storage, SQL, HNSW vector search, hybrid document
-  search and RAG.
+  Embedded database for Dart and Flutter with ACID key/value storage, SQL, HNSW
+  vector search, and hybrid document search for offline apps and RAG. Built in Rust.
 version: 5.0.1
 repository: https://github.com/ayoubzulfiqar/phoenixdb
 issue_tracker: https://github.com/ayoubzulfiqar/phoenixdb/issues
@@ -15,10 +14,10 @@ documentation: https://github.com/ayoubzulfiqar/phoenixdb#readme
 
 topics:
   - database
+  - embedded-database
   - key-value
-  - ffi
   - vector-search
-  - sql
+  - rag
 
 # Dart-only consumers (`dart pub add phoenixdb`) get the same package; the
 # loader in lib/src/bindings.dart finds the native library on disk. Flutter

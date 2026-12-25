@@ -6,8 +6,8 @@ rust-version = "1.89"
 authors = ["PhoenixDB Authors"]
 license = "BSD-3-Clause"
 description = "ACID-compliant embedded key/value engine (B+Tree, MVCC, WAL) with SQL, HNSW vector search and a C ABI"
-repository = "https://github.com/phoenixdb/phoenixdb"
-readme = "README.md"
+repository = "https://github.com/ayoubzulfiqar/phoenixdb"
+readme = "../README.md"
 publish = false
 
 [lib]
