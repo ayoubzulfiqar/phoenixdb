@@ -303,6 +303,31 @@ impl HnswGraph {
         self.nodes.len()
     }
 
+    pub(super) fn valid_topology(&self) -> bool {
+        if self.nodes.is_empty() {
+            return self.entry.is_none() && self.max_level == 0;
+        }
+        if self.params.validate().ok() != Some(self.params)
+            || self
+                .entry
+                .and_then(|entry| self.nodes.get(entry as usize))
+                .is_none_or(|node| node.links.len().checked_sub(1) != Some(self.max_level))
+        {
+            return false;
+        }
+        self.nodes.iter().all(|node| {
+            !node.links.is_empty()
+                && node.links.len() - 1 <= self.max_level
+                && node.links.iter().enumerate().all(|(level, neighbors)| {
+                    neighbors.iter().all(|neighbor| {
+                        self.nodes
+                            .get(*neighbor as usize)
+                            .is_some_and(|target| target.links.len() > level)
+                    })
+                })
+        })
+    }
+
     /// True when no node has been inserted.
     #[must_use]
     pub fn is_empty(&self) -> bool {

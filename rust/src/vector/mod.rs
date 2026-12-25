@@ -53,8 +53,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-/// Magic prefix of a graph snapshot: "PHNXHNS1".
-const SNAPSHOT_MAGIC: u64 = 0x5048_4E58_484E_5331;
+/// Magic prefix of a graph snapshot: "PHNXHNS2".
+const SNAPSHOT_MAGIC: u64 = 0x5048_4E58_484E_5332;
 
 /// Below this many live vectors, search runs exhaustively.
 ///
@@ -116,6 +116,7 @@ struct Snapshot {
     version: u32,
     dim: usize,
     metric: Metric,
+    store_fingerprint: u32,
     graph: HnswGraph,
     /// `id -> ordinal`, so a reload does not have to rescan the vector file.
     ids: Vec<(String, u32)>,
@@ -221,7 +222,7 @@ impl VectorEngine {
         // graph.
         let snapshot_path = Self::snapshot_path(&path);
         let mut next = 0u32;
-        if let Some(snapshot) = Self::load_snapshot(&snapshot_path, dim, metric, store.len())? {
+        if let Some(snapshot) = Self::load_snapshot(&snapshot_path, dim, metric, &store)? {
             next = snapshot.graph.len() as u32;
             graph = snapshot.graph;
             ids.extend(snapshot.ids);
@@ -231,13 +232,12 @@ impl VectorEngine {
         }
 
         // Replay the records the graph does not cover. Each is CRC-checked,
-        // and the first torn one ends the replay: nothing after it can have
-        // been synced (a sync would have made it durable too), so cutting the
-        // tail there never drops a durable record.
+        // and only an invalid final record can be treated as an incomplete
+        // append. Preserve the file if an interior record is damaged.
         for ordinal in next..store.len() as u32 {
             let record = match store.record_at(ordinal) {
                 Ok(r) => r,
-                Err(Error::Corruption(_)) => {
+                Err(Error::Corruption(_)) if ordinal as usize + 1 == store.len() => {
                     store.truncate_to(ordinal as usize)?;
                     break;
                 }
@@ -305,7 +305,7 @@ impl VectorEngine {
         path: &Path,
         dim: usize,
         metric: Metric,
-        store_len: usize,
+        store: &VectorStore,
     ) -> Result<Option<Snapshot>> {
         let bytes = match std::fs::read(path) {
             Ok(b) => b,
@@ -321,6 +321,9 @@ impl VectorEngine {
         if crc32fast::hash(payload) != u32::from_le_bytes([crc[0], crc[1], crc[2], crc[3]]) {
             return Ok(None);
         }
+        if !payload.starts_with(&SNAPSHOT_MAGIC.to_le_bytes()) {
+            return Ok(None);
+        }
         let snapshot: Snapshot = match bincode::deserialize(payload) {
             Ok(s) => s,
             Err(_) => return Ok(None), // corrupt snapshot: rebuild instead
@@ -331,8 +334,12 @@ impl VectorEngine {
             && snapshot.metric == metric
             // More nodes than records means the vector file was truncated or
             // replaced: the vectors win and the graph is rebuilt.
-            && snapshot.graph.len() <= store_len
-            && snapshot.ids.iter().all(|(_, ordinal)| (*ordinal as usize) < snapshot.graph.len());
+            && store.prefix_fingerprint(snapshot.graph.len()) == Some(snapshot.store_fingerprint)
+            && snapshot.graph.valid_topology()
+            && snapshot.ids.iter().all(|(id, ordinal)| {
+                (*ordinal as usize) < snapshot.graph.len()
+                    && store.id_at(*ordinal).as_ref() == Some(id)
+            });
         Ok(usable.then_some(snapshot))
     }
 
@@ -440,15 +447,11 @@ impl VectorEngine {
 
         let mut inner = self.inner.write();
         for (id, vector) in items {
-            // Replacing: tombstone first so the graph stops returning the old
-            // record the moment the new one is visible.
-            if let Some(previous) = inner.ids.get(*id).copied()
-                && !inner.store.is_deleted(previous)
-            {
-                inner.store.tombstone(previous)?;
-                inner.live -= 1;
-            }
-
+            let previous = inner
+                .ids
+                .get(*id)
+                .copied()
+                .filter(|ordinal| !inner.store.is_deleted(*ordinal));
             let norm = if self.metric.uses_norm() {
                 distance::norm(vector)
             } else {
@@ -457,6 +460,13 @@ impl VectorEngine {
             let ordinal = inner
                 .store
                 .append(id, vector, norm, self.options.sync_on_insert)?;
+            if let Some(previous) = previous {
+                if let Err(error) = inner.store.tombstone(previous) {
+                    inner.store.truncate_to(ordinal as usize)?;
+                    return Err(error);
+                }
+                inner.live -= 1;
+            }
 
             // Graph and store share one id space, so the ordinal the store
             // just handed out must be the graph's next node.
@@ -732,6 +742,10 @@ impl VectorEngine {
             version: store::VECTOR_FORMAT_VERSION,
             dim: self.dim,
             metric: self.metric,
+            store_fingerprint: inner
+                .store
+                .prefix_fingerprint(inner.graph.len())
+                .ok_or_else(|| Error::corrupt("graph covers records outside the vector store"))?,
             graph: inner.graph.clone(),
             ids,
         };
@@ -1172,6 +1186,28 @@ mod tests {
             VectorEngine::open(&path, 16, Metric::Cosine, VectorOptions::default()).unwrap();
         assert_eq!(engine.len(), 80);
         assert_eq!(engine.search(&query, 5, None).unwrap(), before);
+    }
+
+    #[test]
+    fn snapshot_from_another_same_shape_store_is_rebuilt() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = dir.path().join("first.pvec");
+        let second = dir.path().join("second.pvec");
+        {
+            let old =
+                VectorEngine::open(&first, 2, Metric::Cosine, VectorOptions::default()).unwrap();
+            old.insert("old", &[1.0, 0.0]).unwrap();
+        }
+        {
+            let new =
+                VectorEngine::open(&second, 2, Metric::Cosine, VectorOptions::default()).unwrap();
+            new.insert("new", &[0.0, 1.0]).unwrap();
+        }
+        std::fs::copy(&second, &first).unwrap();
+        let reopened =
+            VectorEngine::open(&first, 2, Metric::Cosine, VectorOptions::default()).unwrap();
+        assert!(matches!(reopened.get("old"), Err(Error::NotFound)));
+        assert_eq!(reopened.get("new").unwrap(), vec![0.0, 1.0]);
     }
 
     #[test]

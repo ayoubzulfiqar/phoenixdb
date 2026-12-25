@@ -332,13 +332,31 @@ impl VectorStore {
         if sync_now {
             self.file()?.sync_data()?;
         }
-        self.count += 1;
-        Self::write_header(self.file()?, self.dim, self.metric, self.count as u64)?;
+        let next_count = self.count + 1;
+        Self::write_header(self.file()?, self.dim, self.metric, next_count as u64)?;
         if sync_now {
             self.file()?.sync_data()?;
             self.dirty_bytes = 0;
         }
+        self.count = next_count;
         Ok(ordinal)
+    }
+
+    /// Identifies the exact immutable prefix covered by a cached graph.
+    /// Tombstones can change after a snapshot and are read from the store.
+    pub(super) fn prefix_fingerprint(&self, count: usize) -> Option<u32> {
+        if count > self.count {
+            return None;
+        }
+        let mut hash = crc32fast::Hasher::new();
+        for index in 0..count {
+            let raw = self
+                .map
+                .slice(HEADER_LEN + index * self.stride, self.stride)?;
+            hash.update(&raw[4..8]);
+            hash.update(&raw[12..]);
+        }
+        Some(hash.finalize())
     }
 
     /// Marks record `ordinal` deleted, in place.
