@@ -712,30 +712,31 @@ fn reopening_with_a_different_text_index_is_refused() {
 }
 
 #[test]
-fn a_failed_upsert_restores_the_previous_embeddings() {
+fn interrupted_replacement_keeps_the_committed_embedding() {
     let dir = tempfile::tempdir().unwrap();
+    {
+        let c = open(dir.path(), 2);
+        c.upsert(&[doc("keep", "original", json!({}), Some(vec![1.0, 0.0]))])
+            .unwrap();
+        c.inject_orphan_vector("keep", &[0.0, 1.0]).unwrap();
+        assert_eq!(
+            c.get("keep", true).unwrap().unwrap().vector,
+            Some(vec![1.0, 0.0])
+        );
+        c.flush().unwrap();
+        c.simulate_crash();
+    }
     let c = open(dir.path(), 2);
-    c.upsert(&[
-        doc("keep", "t", json!({}), Some(vec![1.0, 0.0])),
-        doc("gone", "t", json!({}), Some(vec![0.0, 1.0])),
-    ])
-    .unwrap();
-
-    // Exactly what `upsert` does when the commit fails after the vectors are
-    // written: the old embedding is put back, and an id that had none is
-    // removed again.
-    let engine = c.vectors.as_ref().unwrap();
-    let undo = vec![
-        ("keep".to_string(), engine.get("keep").ok()),
-        ("fresh".to_string(), None),
-    ];
-    engine.insert("keep", &[0.5, 0.5]).unwrap();
-    engine.insert("fresh", &[0.1, 0.9]).unwrap();
-    Collection::undo_vectors(engine, &undo);
-
-    assert_eq!(engine.get("keep").unwrap(), vec![1.0, 0.0], "restored");
-    assert!(!engine.contains("fresh"), "a new vector is withdrawn");
-    assert!(engine.contains("gone"), "untouched ids are left alone");
+    let committed = c.get("keep", true).unwrap().unwrap();
+    assert_eq!(committed.text.as_deref(), Some("original"));
+    assert_eq!(committed.vector, Some(vec![1.0, 0.0]));
+    assert_eq!(c.stats().unwrap().repaired, 1);
+    c.upsert(&[doc("keep", "replacement", json!({}), Some(vec![0.0, 1.0]))])
+        .unwrap();
+    assert_eq!(
+        c.get("keep", true).unwrap().unwrap().vector,
+        Some(vec![0.0, 1.0])
+    );
 }
 
 #[test]
@@ -776,7 +777,7 @@ fn an_embedding_a_document_claims_but_lost_is_recorded_as_absent() {
             .unwrap();
         // The vector file loses its tail while the document survives.
         let engine = c.vectors.as_ref().unwrap();
-        engine.remove("a").unwrap();
+        engine.remove(&c.vector_refs.read().by_doc["a"]).unwrap();
         engine.flush().unwrap();
         c.simulate_crash();
     }

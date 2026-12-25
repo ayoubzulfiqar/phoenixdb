@@ -22,8 +22,8 @@
 //! write and `fsync` the vectors, and only then commit, so a committed
 //! document always has its vector. A crash between the vector write and the
 //! commit can leave an orphaned vector, which the next open removes; a crash
-//! while *replacing* a document can leave its new embedding next to its old
-//! text until the (unacknowledged) upsert is retried.
+//! while replacing a document leaves the previously committed embedding
+//! reachable through its original reference.
 //!
 //! Within one [`Collection::upsert`] batch a repeated id is applied in order,
 //! so the last occurrence wins.
@@ -73,10 +73,12 @@ use std::path::{Path, PathBuf};
 const CFG_KEY: &[u8] = b"\x10cfg";
 const STATS_KEY: &[u8] = b"\x10stats";
 const OPEN_KEY: &[u8] = b"\x10open";
+const NEXT_VECTOR_KEY: &[u8] = b"\x10next_vector";
 const DOC: u8 = 0x11; // DOC id -> DocRecord
 const META: u8 = 0x12; // META field 0 value id -> []
 const TERM: u8 = 0x13; // TERM term 0 id -> (tf, doc_len)
 const IDS: u8 = 0x15; // IDS id -> []
+const VECTOR_REF: u8 = 0x16; // VECTOR_REF document id -> immutable vector id
 
 /// Index-key tag of a presence entry (`META field 0 PRESENT id`); scalar
 /// encodings use tags 1..=4, so presence entries sort before every value.
@@ -481,14 +483,38 @@ impl std::fmt::Debug for DocumentWatcher {
     }
 }
 
+#[derive(Default)]
+struct VectorRefs {
+    by_doc: HashMap<String, String>,
+    by_vector: HashMap<String, String>,
+}
+
+impl VectorRefs {
+    fn set(&mut self, id: &str, vector: Option<String>) -> Option<String> {
+        let previous = self.by_doc.remove(id);
+        if let Some(old) = &previous {
+            self.by_vector.remove(old);
+        }
+        if let Some(vector) = vector {
+            self.by_vector.insert(vector.clone(), id.to_string());
+            self.by_doc.insert(id.to_string(), vector);
+        }
+        previous
+    }
+
+    fn get(&self, engine: &VectorEngine, id: &str) -> Option<Vec<f32>> {
+        engine.get(self.by_doc.get(id)?).ok()
+    }
+}
+
 /// A collection of documents; see the module docs.
 pub struct Collection {
     dir: PathBuf,
     db: Database,
     vectors: Option<VectorEngine>,
+    vector_refs: parking_lot::RwLock<VectorRefs>,
     config: Config,
     metric: Metric,
-    sync_on_write: bool,
     repaired: u64,
     crashed: bool,
 }
@@ -643,18 +669,34 @@ impl Collection {
             dir,
             db,
             vectors,
+            vector_refs: parking_lot::RwLock::new(VectorRefs::default()),
             config,
             metric,
-            sync_on_write: options.sync_on_write,
             repaired: 0,
-            crashed: false,
+            crashed: true,
         };
+        if collection.vectors.is_some() {
+            let txn = collection.db.begin(true)?;
+            let refs = collection.load_vector_refs(txn);
+            collection.db.rollback(txn)?;
+            *collection.vector_refs.get_mut() = refs?;
+        }
         // An "open" marker surviving from last time means the previous
         // session never closed cleanly: reconcile the two stores.
-        if collection.db.get_auto(OPEN_KEY).is_ok() {
+        let unclean = match collection.db.get_auto(OPEN_KEY) {
+            Ok(_) => true,
+            Err(Error::NotFound) => false,
+            Err(error) => return Err(error),
+        };
+        let mismatched = collection
+            .vectors
+            .as_ref()
+            .is_some_and(|engine| engine.len() != collection.vector_refs.get_mut().by_doc.len());
+        if unclean || mismatched {
             collection.repaired = collection.reconcile()?;
         }
         collection.db.put_auto(OPEN_KEY, &[1])?;
+        collection.crashed = false;
         Ok(collection)
     }
 
@@ -676,67 +718,88 @@ impl Collection {
         self.metric
     }
 
-    /// Removes vectors whose document never committed; counts documents
-    /// whose vector was lost. Returns how many problems were found.
+    fn load_vector_refs(&self, txn: u64) -> Result<VectorRefs> {
+        let mut refs = VectorRefs::default();
+        // Read the document scan before resolving references: its callback
+        // holds the database read lock.
+        let mut vector_docs = Vec::new();
+        self.prefix_scan(txn, &[DOC], |id, bytes| {
+            let record: DocRecord = bincode::deserialize(bytes)?;
+            if record.has_vector {
+                let id = std::str::from_utf8(id)
+                    .map_err(|_| Error::corrupt("invalid document id in collection"))?;
+                vector_docs.push(id.to_string());
+            }
+            Ok(())
+        })?;
+        for id in vector_docs {
+            let reference = match self.db.get(txn, &key(VECTOR_REF, &[id.as_bytes()])) {
+                Ok(value) => String::from_utf8(value)
+                    .map_err(|_| Error::corrupt("invalid collection vector reference"))?,
+                // Existing collections addressed their original vectors by document id.
+                Err(Error::NotFound) => id.clone(),
+                Err(e) => return Err(e),
+            };
+            if refs.by_vector.contains_key(&reference) {
+                return Err(Error::corrupt("two documents reference the same vector"));
+            }
+            refs.set(&id, Some(reference));
+        }
+        Ok(refs)
+    }
+
+    fn allocate_vector_ref(&self, txn: u64) -> Result<String> {
+        let next = match self.db.get(txn, NEXT_VECTOR_KEY) {
+            Ok(value) => bincode::deserialize::<u64>(&value)?,
+            Err(Error::NotFound) => 0,
+            Err(e) => return Err(e),
+        };
+        let following = next
+            .checked_add(1)
+            .ok_or_else(|| Error::Full("collection vector generation exhausted".into()))?;
+        self.db
+            .insert(txn, NEXT_VECTOR_KEY, &bincode::serialize(&following)?)?;
+        // User document ids cannot contain control characters.
+        Ok(format!("\0{next:016x}"))
+    }
+
+    /// Reclaims unreferenced records and records lost legacy embeddings.
     fn reconcile(&self) -> Result<u64> {
         let Some(engine) = &self.vectors else {
             return Ok(0);
         };
+        let mut refs = self.vector_refs.write();
         let mut repaired = 0u64;
-        // A vector whose document is absent — or whose document says it has
-        // none — can never be returned by a search, so drop it. Without this,
-        // a filter-only or vector search would report a phantom id.
-        for id in engine.ids() {
-            let record = self.record_auto(&id)?;
-            if record.is_none_or(|r| !r.has_vector) {
-                engine.remove(&id)?;
+        for vector in engine.ids() {
+            if !refs.by_vector.contains_key(&vector) {
+                engine.remove(&vector)?;
                 repaired += 1;
             }
         }
         if repaired > 0 {
             engine.flush()?;
         }
-
-        // The other direction: a document claiming an embedding the index
-        // lost (a truncated vector file). Record the truth, so `get` and
-        // search agree and the caller can re-ingest those documents.
-        let txn = self.db.begin(true)?;
-        let ids = self.all_ids(txn);
-        let _ = self.db.rollback(txn);
-        let mut lost = Vec::new();
-        for id in ids? {
-            if let Some(record) = self.record_auto(&id)?
-                && record.has_vector
-                && !engine.contains(&id)
-            {
-                lost.push((id, record));
-            }
-        }
+        let lost: Vec<String> = refs
+            .by_doc
+            .iter()
+            .filter(|(_, vector)| !engine.contains(vector))
+            .map(|(id, _)| id.clone())
+            .collect();
         if !lost.is_empty() {
-            repaired += lost.len() as u64;
-            let _turn = self.db.serialize_writes();
-            let txn = self.db.begin(false)?;
-            let staged = (|| -> Result<()> {
-                for (id, record) in &lost {
-                    let fixed = DocRecord {
-                        has_vector: false,
-                        ..record.clone()
-                    };
-                    self.db.insert(
-                        txn,
-                        &key(DOC, &[id.as_bytes()]),
-                        &bincode::serialize(&fixed)?,
-                    )?;
+            self.db.write_batch(|batch| {
+                for id in &lost {
+                    let doc_key = key(DOC, &[id.as_bytes()]);
+                    let mut record: DocRecord = bincode::deserialize(&batch.get(&doc_key)?)?;
+                    record.has_vector = false;
+                    batch.put(&doc_key, &bincode::serialize(&record)?)?;
+                    batch.delete_if_exists(&key(VECTOR_REF, &[id.as_bytes()]))?;
                 }
                 Ok(())
-            })();
-            match staged {
-                Ok(()) => self.db.commit(txn)?,
-                Err(e) => {
-                    let _ = self.db.rollback(txn);
-                    return Err(e);
-                }
+            })?;
+            for id in &lost {
+                refs.set(id, None);
             }
+            repaired += lost.len() as u64;
         }
         Ok(repaired)
     }
@@ -944,11 +1007,12 @@ impl Collection {
 
     /// The document with `id`, with its embedding when `with_vector`.
     pub fn get(&self, id: &str, with_vector: bool) -> Result<Option<Document>> {
+        let refs = self.vector_refs.read();
         let Some(record) = self.record_auto(id)? else {
             return Ok(None);
         };
         let vector = match (&self.vectors, with_vector && record.has_vector) {
-            (Some(engine), true) => engine.get(id).ok(),
+            (Some(engine), true) => refs.get(engine, id),
             _ => None,
         };
         Ok(Some(Document {
@@ -1081,6 +1145,7 @@ impl Collection {
 
     /// Statistics.
     pub fn stats(&self) -> Result<CollectionStats> {
+        let refs = self.vector_refs.read();
         let txn = self.db.begin(true)?;
         let c = self.counters(txn);
         let _ = self.db.rollback(txn);
@@ -1089,7 +1154,7 @@ impl Collection {
             documents: c.docs,
             text_index: self.config.text_index,
             text_documents: c.text_docs,
-            vectors: self.vectors.as_ref().map_or(0, |v| v.len() as u64),
+            vectors: refs.by_doc.len() as u64,
             dim: self.config.dim,
             repaired: self.repaired,
         })
@@ -1153,19 +1218,35 @@ impl Collection {
             prepared.push((doc, flat, terms, record, encoded));
         }
 
+        let last: HashMap<&str, usize> = docs
+            .iter()
+            .enumerate()
+            .map(|(index, doc)| (doc.id.as_str(), index))
+            .collect();
+        let mut refs = self.vector_refs.write();
         let _turn = self.db.serialize_writes();
         let txn = self.db.begin(false)?;
-        let staged = (|| -> Result<Vec<String>> {
+        let mut references = Vec::new();
+        let staged = (|| -> Result<()> {
             let mut counters = self.counters(txn)?;
-            let mut vectorless = Vec::new();
-            for (doc, flat, terms, record, encoded) in &prepared {
+            for (index, (doc, flat, terms, record, encoded)) in prepared.iter().enumerate() {
+                if last[doc.id.as_str()] != index {
+                    continue;
+                }
                 if let Some(old) = self.record_in(txn, &doc.id)? {
                     self.unindex(txn, &doc.id, &old, &mut counters)?;
-                    if old.has_vector && !record.has_vector {
-                        vectorless.push(doc.id.clone());
-                    }
                 }
                 let id = doc.id.as_bytes();
+                let ref_key = key(VECTOR_REF, &[id]);
+                let new_ref = if doc.vector.is_some() {
+                    let reference = self.allocate_vector_ref(txn)?;
+                    self.db.insert(txn, &ref_key, reference.as_bytes())?;
+                    Some(reference)
+                } else {
+                    remove_if_present(&self.db, txn, &ref_key)?;
+                    None
+                };
+                references.push((*doc, new_ref));
                 self.db.insert(txn, &key(DOC, &[id]), encoded)?;
                 self.db.insert(txn, &key(IDS, &[id]), &[])?;
                 for k in index_keys(flat, id) {
@@ -1191,86 +1272,41 @@ impl Collection {
             }
             self.db
                 .insert(txn, STATS_KEY, &bincode::serialize(&counters)?)?;
-            Ok(vectorless)
+            Ok(())
         })();
-        let mut vectorless = match staged {
-            Ok(v) => v,
-            Err(e) => {
-                let _ = self.db.rollback(txn);
-                return Err(e);
-            }
-        };
-
-        // Vectors go to disk before the documents commit, so a committed
-        // document never lacks its vector. Inserting a vector for an id that
-        // already has one *replaces* it, so the previous embedding is copied
-        // out first: if the commit then fails, the documents roll back and
-        // these restore the index to match them. Without that, a failed
-        // upsert would leave the old text paired with the new embedding, and
-        // the old embedding would be gone for good.
-        let mut undo: Vec<(String, Option<Vec<f32>>)> = Vec::new();
-        if let Some(engine) = &self.vectors {
-            let items: Vec<(&str, &[f32])> = prepared
-                .iter()
-                .filter_map(|(doc, ..)| doc.vector.as_deref().map(|v| (doc.id.as_str(), v)))
-                .collect();
-            for (id, _) in &items {
-                undo.push(((*id).to_string(), engine.get(id).ok()));
-            }
-            let written = engine.insert_many(&items).and_then(|()| {
-                if self.sync_on_write {
-                    engine.flush()
-                } else {
-                    Ok(())
-                }
-            });
-            if let Err(e) = written {
-                let _ = self.db.rollback(txn);
-                Self::undo_vectors(engine, &undo);
-                return Err(e);
-            }
-        }
-        if let Err(e) = self.db.commit(txn) {
-            let _ = self.db.rollback(txn);
+        let result = staged.and_then(|()| {
             if let Some(engine) = &self.vectors {
-                Self::undo_vectors(engine, &undo);
+                let items: Vec<_> = references
+                    .iter()
+                    .filter_map(|(doc, reference)| {
+                        Some((reference.as_deref()?, doc.vector.as_deref()?))
+                    })
+                    .collect();
+                if !items.is_empty() {
+                    engine.insert_many(&items)?;
+                    // Checkpoint can sync documents even when per-write WAL
+                    // sync is disabled. The references always need a durable target.
+                    engine.flush()?;
+                }
             }
-            return Err(e);
+            self.db.commit(txn)
+        });
+        if let Err(error) = result {
+            let _ = self.db.rollback(txn);
+            // A WAL I/O error has an uncertain outcome. Preserve both
+            // generations so recovery can follow the durable reference.
+            return Err(error);
         }
-        // Only ids whose *final* version in this batch has no vector.
-        let last: HashMap<&str, bool> = docs
-            .iter()
-            .map(|d| (d.id.as_str(), d.vector.is_some()))
-            .collect();
-        vectorless.retain(|id| last.get(id.as_str()) == Some(&false));
-        if let Some(engine) = &self.vectors {
-            for id in vectorless {
-                let _ = engine.remove(&id);
+        for (doc, reference) in references {
+            if let Some(old) = refs.set(&doc.id, reference)
+                && let Some(engine) = &self.vectors
+            {
+                let _ = engine.remove(&old);
             }
         }
         Ok(())
     }
 
-    /// Puts the vector index back the way it was after a failed upsert:
-    /// restores what each id held before, or removes it if it held nothing.
-    ///
-    /// Best effort — the upsert is already failing, and the next open (or
-    /// [`Collection::verify`]) reports anything left inconsistent.
-    fn undo_vectors(engine: &VectorEngine, undo: &[(String, Option<Vec<f32>>)]) {
-        for (id, previous) in undo {
-            match previous {
-                Some(vector) => {
-                    let _ = engine.insert(id, vector);
-                }
-                None => {
-                    let _ = engine.remove(id);
-                }
-            }
-        }
-        let _ = engine.flush();
-    }
-
-    /// Removes a document's index entries and counts (not its record).
     fn unindex(&self, txn: u64, id: &str, old: &DocRecord, counters: &mut Counters) -> Result<()> {
         let idb = id.as_bytes();
         // The stored metadata passed `flatten` when it was written, so this
@@ -1295,6 +1331,7 @@ impl Collection {
 
     /// Deletes documents by id; returns how many existed.
     pub fn delete(&self, ids: &[&str]) -> Result<u64> {
+        let mut refs = self.vector_refs.write();
         let _turn = self.db.serialize_writes();
         let txn = self.db.begin(false)?;
         let staged = (|| -> Result<Vec<String>> {
@@ -1307,6 +1344,7 @@ impl Collection {
                 self.unindex(txn, id, &old, &mut counters)?;
                 remove_if_present(&self.db, txn, &key(DOC, &[id.as_bytes()]))?;
                 remove_if_present(&self.db, txn, &key(IDS, &[id.as_bytes()]))?;
+                remove_if_present(&self.db, txn, &key(VECTOR_REF, &[id.as_bytes()]))?;
                 removed.push((*id).to_string());
             }
             self.db
@@ -1326,9 +1364,11 @@ impl Collection {
         }
         // After the commit: a crash here leaves an orphaned vector, which
         // recovery removes.
-        if let Some(engine) = &self.vectors {
-            for id in &removed {
-                let _ = engine.remove(id);
+        for id in &removed {
+            if let Some(old) = refs.set(id, None)
+                && let Some(engine) = &self.vectors
+            {
+                let _ = engine.remove(&old);
             }
         }
         Ok(removed.len() as u64)
@@ -1377,8 +1417,9 @@ impl Collection {
             .max(req.k)
             .clamp(20, MAX_CANDIDATES);
 
+        let refs = self.vector_refs.read();
         let txn = self.db.begin(true)?;
-        let result = self.search_in(txn, req, text_query, fetch);
+        let result = self.search_in(txn, req, text_query, fetch, &refs);
         let _ = self.db.rollback(txn);
         result
     }
@@ -1389,6 +1430,7 @@ impl Collection {
         req: &SearchRequest,
         text_query: Option<&str>,
         fetch: usize,
+        refs: &VectorRefs,
     ) -> Result<Vec<Hit>> {
         let allowed = self.filter_ids(txn, req.filter.as_ref())?;
         if allowed.as_ref().is_some_and(BTreeSet::is_empty) {
@@ -1400,14 +1442,19 @@ impl Collection {
             (Some(query), Some(engine)) => {
                 let matches = match &allowed {
                     Some(ids) => {
-                        let refs: Vec<&str> = ids.iter().map(String::as_str).collect();
-                        engine.search_ids(query, fetch, req.ef, &refs)?
+                        let selected: Vec<&str> = ids
+                            .iter()
+                            .filter_map(|id| refs.by_doc.get(id).map(String::as_str))
+                            .collect();
+                        engine.search_ids(query, fetch, req.ef, &selected)?
                     }
-                    None => engine.search(query, fetch, req.ef)?,
+                    None => engine.search_filtered(query, fetch, req.ef, &|id| {
+                        refs.by_vector.contains_key(id)
+                    })?,
                 };
                 matches
                     .into_iter()
-                    .map(|m| (m.id, m.distance, m.score))
+                    .filter_map(|m| Some((refs.by_vector.get(&m.id)?.clone(), m.distance, m.score)))
                     .collect()
             }
             _ => Vec::new(),
@@ -1435,7 +1482,7 @@ impl Collection {
         };
 
         if let (Some(lambda), Some(engine)) = (req.mmr, &self.vectors) {
-            scored = mmr(engine, scored, req.k, lambda);
+            scored = mmr(scored, req.k, lambda, |id| refs.get(engine, id));
         } else {
             scored.truncate(req.k);
         }
@@ -1461,7 +1508,7 @@ impl Collection {
             if req.include_vector
                 && let Some(engine) = &self.vectors
             {
-                hit.vector = engine.get(&hit.id).ok();
+                hit.vector = refs.get(engine, &hit.id);
             }
             out.push(hit);
         }
@@ -1539,12 +1586,11 @@ impl Collection {
     ///
     /// [`TreeReport`]: crate::TreeReport
     pub fn verify(&self) -> Result<CollectionReport> {
+        let refs = self.vector_refs.read();
         let tree = self.db.check()?;
         let txn = self.db.begin(true)?;
-        let ids = self.all_ids(txn);
         let counters = self.counters(txn);
         let _ = self.db.rollback(txn);
-        let ids = ids?;
         let documents = counters?.docs;
 
         let mut orphan_vectors = 0;
@@ -1553,20 +1599,17 @@ impl Collection {
         let mut dead_vectors = 0;
         if let Some(engine) = &self.vectors {
             for id in engine.ids() {
-                if ids.contains(&id) {
+                if refs.by_vector.contains_key(&id) {
                     vectors += 1;
                 } else {
                     orphan_vectors += 1;
                 }
             }
-            for id in &ids {
-                if let Some(record) = self.record_auto(id)?
-                    && record.has_vector
-                    && !engine.contains(id)
-                {
-                    missing_vectors += 1;
-                }
-            }
+            missing_vectors = refs
+                .by_vector
+                .keys()
+                .filter(|id| !engine.contains(id))
+                .count() as u64;
             let stats = engine.stats();
             dead_vectors = stats.deleted as u64;
         }
@@ -1587,17 +1630,12 @@ impl Collection {
     /// for the duration, and a crash mid-compaction leaves the previous
     /// contents intact.
     pub fn compact(&self) -> Result<usize> {
+        let refs = self.vector_refs.write();
         let _turn = self.db.serialize_writes();
         let mut reclaimed = 0;
         if let Some(engine) = &self.vectors {
-            // An orphan is a vector whose document never committed (or whose
-            // delete committed first); tombstoning makes `compact` drop it.
-            let txn = self.db.begin(true)?;
-            let ids = self.all_ids(txn);
-            let _ = self.db.rollback(txn);
-            let ids = ids?;
             for id in engine.ids() {
-                if !ids.contains(&id) {
+                if !refs.by_vector.contains_key(&id) {
                     engine.remove(&id)?;
                 }
             }
@@ -1637,6 +1675,7 @@ impl Collection {
 
     /// Syncs the vectors and checkpoints the documents.
     pub fn flush(&self) -> Result<()> {
+        let _refs = self.vector_refs.read();
         if let Some(engine) = &self.vectors {
             engine.save(None)?;
         }
@@ -1661,7 +1700,11 @@ impl Collection {
     #[doc(hidden)]
     pub fn inject_orphan_vector(&self, id: &str, vector: &[f32]) -> Result<()> {
         match &self.vectors {
-            Some(engine) => engine.insert(id, vector),
+            Some(engine) => {
+                let _refs = self.vector_refs.write();
+                let orphan = format!("\0orphan:{id}");
+                engine.insert(&orphan, vector)
+            }
             None => Err(Error::invalid("this collection has no vectors")),
         }
     }
@@ -1837,12 +1880,17 @@ fn cosine(a: &[f32], b: &[f32]) -> f32 {
 /// Relevance is the fused score normalised to `[0, 1]`, so MMR works for text
 /// and hybrid rankings too; redundancy is cosine similarity of embeddings
 /// (documents without one are never considered redundant).
-fn mmr(engine: &VectorEngine, candidates: Vec<Hit>, k: usize, lambda: f32) -> Vec<Hit> {
+fn mmr(
+    candidates: Vec<Hit>,
+    k: usize,
+    lambda: f32,
+    vector: impl Fn(&str) -> Option<Vec<f32>>,
+) -> Vec<Hit> {
     let (lo, hi) = min_max(candidates.iter().map(|h| h.score));
     let mut pool: Vec<(Hit, Option<Vec<f32>>, f32)> = candidates
         .into_iter()
         .map(|h| {
-            let v = engine.get(&h.id).ok();
+            let v = vector(&h.id);
             let rel = normalise(h.score, lo, hi);
             (h, v, rel)
         })
