@@ -38,8 +38,10 @@ use crate::sql::catalog::{
     Cell, Row, TableSchema, fold, pk_key, pk_prefix, pk_ready_key, row_id_of, row_key, row_prefix,
     schema_key, validate_name,
 };
+use crate::txn::Write;
 use crate::{Database, prefix_successor};
-use std::collections::{HashMap, HashSet};
+use std::cell::RefCell;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Bound;
 
 /// How many times an autocommit statement is retried after a conflict.
@@ -196,12 +198,17 @@ impl<'a> Executor<'a> {
 
     /// Executes an already-parsed statement inside transaction `txn`.
     pub fn execute_in(&self, txn: u64, stmt: &Statement, params: &[Value]) -> Result<QueryResult> {
+        let revision = stmt
+            .is_mutation()
+            .then(|| self.db.statement_revision(txn))
+            .transpose()?;
         let ctx = Ctx {
             db: self.db,
             txn,
             params,
+            writes: RefCell::new(BTreeMap::new()),
         };
-        match stmt {
+        let result = match stmt {
             Statement::CreateTable {
                 table,
                 columns,
@@ -236,7 +243,12 @@ impl<'a> Executor<'a> {
                 filter,
             } => ctx.update(table, assignments, filter.as_ref()),
             Statement::Delete { table, filter } => ctx.delete(table, filter.as_ref()),
+        }?;
+        if let Some(revision) = revision {
+            self.db
+                .stage_statement(txn, revision, ctx.writes.into_inner())?;
         }
+        Ok(result)
     }
 }
 
@@ -275,12 +287,16 @@ struct Ctx<'a> {
     db: &'a Database,
     txn: u64,
     params: &'a [Value],
+    writes: RefCell<BTreeMap<Vec<u8>, Write>>,
 }
 
 impl Ctx<'_> {
     // ---- storage through the transaction -----------------------------------
 
     fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
+        if let Some(write) = self.writes.borrow().get(key) {
+            return Ok(write.as_value().map(<[u8]>::to_vec));
+        }
         match self.db.get(self.txn, key) {
             Ok(v) => Ok(Some(v)),
             Err(Error::NotFound) => Ok(None),
@@ -289,14 +305,18 @@ impl Ctx<'_> {
     }
 
     fn put(&self, key: &[u8], value: &[u8]) -> Result<()> {
-        self.db.insert(self.txn, key, value)
+        Database::validate_write(key, Some(value))?;
+        self.writes
+            .borrow_mut()
+            .insert(key.to_vec(), Write::Put(value.to_vec()));
+        Ok(())
     }
 
     fn remove(&self, key: &[u8]) -> Result<()> {
-        match self.db.delete(self.txn, key) {
-            Ok(()) | Err(Error::NotFound) => Ok(()),
-            Err(e) => Err(e),
+        if self.get(key)?.is_some() {
+            self.writes.borrow_mut().insert(key.to_vec(), Write::Delete);
         }
+        Ok(())
     }
 
     /// Every `(key, value)` under `prefix`, via this transaction's snapshot.
@@ -312,7 +332,25 @@ impl Ctx<'_> {
                 out.push((k, v));
                 Ok(true)
             })?;
-        Ok(out)
+        let writes = self.writes.borrow();
+        let mut local = writes
+            .range::<[u8], _>((Bound::Included(prefix), hi))
+            .peekable();
+        if local.peek().is_none() {
+            return Ok(out);
+        }
+        let mut merged: BTreeMap<_, _> = out.into_iter().collect();
+        for (key, write) in local {
+            match write {
+                Write::Put(value) => {
+                    merged.insert(key.clone(), value.clone());
+                }
+                Write::Delete => {
+                    merged.remove(key);
+                }
+            }
+        }
+        Ok(merged.into_iter().collect())
     }
 
     fn load_schema(&self, table: &str) -> Result<TableSchema> {

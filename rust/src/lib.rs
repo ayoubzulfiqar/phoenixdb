@@ -324,6 +324,33 @@ impl Database {
         Ok(())
     }
 
+    #[cfg(feature = "sql")]
+    fn statement_revision(&self, txn_id: u64) -> Result<u64> {
+        let inner = self.inner.read();
+        inner.versions.check_writable(txn_id)?;
+        Ok(inner.versions.get(txn_id)?.write_revision)
+    }
+
+    #[cfg(feature = "sql")]
+    fn stage_statement(
+        &self,
+        txn_id: u64,
+        revision: u64,
+        writes: std::collections::BTreeMap<Vec<u8>, Write>,
+    ) -> Result<()> {
+        let mut inner = self.inner.write();
+        let txn = inner.versions.get_mut(txn_id)?;
+        if txn.write_revision != revision {
+            return Err(Error::Conflict);
+        }
+        if !writes.is_empty() {
+            self.metrics.writes.add(writes.len() as u64);
+            txn.writes.extend(writes);
+            txn.write_revision += 1;
+        }
+        Ok(())
+    }
+
     /// Stages a delete in transaction `txn_id`.
     ///
     /// Returns [`Error::NotFound`] when the key is not visible to the snapshot,

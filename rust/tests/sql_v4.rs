@@ -550,3 +550,25 @@ fn errors_matter_not_existence_guesses() {
     assert!(err(&db, "SELECT a FROM g WHERE nmae = 1").contains("no column"));
     assert!(err(&db, "SELECT a FROM g ORDER BY nmae").contains("no column"));
 }
+
+#[test]
+fn failed_statement_preserves_only_the_callers_earlier_writes() {
+    let (_dir, db) = db();
+    let sql = Executor::new(&db);
+    sql.run("CREATE TABLE t (id TEXT PRIMARY KEY)").unwrap();
+    let txn = db.begin(false).unwrap();
+    sql.run_in(txn, "INSERT INTO t VALUES ('earlier')", &[])
+        .unwrap();
+    let oversized = Value::Text("a".repeat(2000));
+    assert!(
+        sql.run_in(txn, "INSERT INTO t VALUES ('short'), (?)", &[oversized])
+            .is_err()
+    );
+    db.commit(txn).unwrap();
+    assert_eq!(
+        rows(&db, "SELECT id FROM t"),
+        vec![vec![Cell::Text("earlier".into())]]
+    );
+    sql.run("INSERT INTO t VALUES ('next')").unwrap();
+    assert_eq!(sql.run("SELECT * FROM t").unwrap().row_count(), 2);
+}

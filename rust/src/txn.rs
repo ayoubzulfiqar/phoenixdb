@@ -77,6 +77,8 @@ pub struct Transaction {
     pub state: TxnState,
     /// Uncommitted writes, applied over the snapshot on read.
     pub writes: BTreeMap<Vec<u8>, Write>,
+    #[cfg(feature = "sql")]
+    pub(crate) write_revision: u64,
     /// True when the transaction is read-only (no writer lock needed).
     pub read_only: bool,
 }
@@ -88,6 +90,8 @@ impl Transaction {
             snapshot,
             state: TxnState::Active,
             writes: BTreeMap::new(),
+            #[cfg(feature = "sql")]
+            write_revision: 0,
             read_only,
         }
     }
@@ -199,6 +203,10 @@ impl VersionStore {
             return Err(Error::invalid("cannot write in a read-only transaction"));
         }
         txn.writes.insert(key, write);
+        #[cfg(feature = "sql")]
+        {
+            txn.write_revision += 1;
+        }
         Ok(())
     }
 
