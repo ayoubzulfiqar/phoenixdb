@@ -18,186 +18,196 @@ import '../bindings.dart';
 final class PhoenixCollectionNative extends Opaque {}
 
 /// Native signature for `phoenix_collection_open`.
-typedef CollectionOpenNative =
-    Int32 Function(
-      Pointer<Utf8> path,
-      Pointer<Utf8> optionsJson,
-      Pointer<Pointer<PhoenixCollectionNative>> outHandle,
-    );
+typedef CollectionOpenNative = Int32 Function(
+  Pointer<Utf8> path,
+  Pointer<Utf8> optionsJson,
+  Pointer<Pointer<PhoenixCollectionNative>> outHandle,
+);
 
 /// Dart signature for `phoenix_collection_open`.
-typedef CollectionOpenDart =
-    int Function(
-      Pointer<Utf8> path,
-      Pointer<Utf8> optionsJson,
-      Pointer<Pointer<PhoenixCollectionNative>> outHandle,
-    );
+typedef CollectionOpenDart = int Function(
+  Pointer<Utf8> path,
+  Pointer<Utf8> optionsJson,
+  Pointer<Pointer<PhoenixCollectionNative>> outHandle,
+);
 
 /// Native signature for `phoenix_collection_close`.
-typedef CollectionCloseNative =
-    Void Function(Pointer<PhoenixCollectionNative> handle);
+typedef CollectionCloseNative = Void Function(
+  Pointer<PhoenixCollectionNative> handle,
+);
 
 /// Dart signature for `phoenix_collection_close`.
-typedef CollectionCloseDart =
-    void Function(Pointer<PhoenixCollectionNative> handle);
+typedef CollectionCloseDart = void Function(
+  Pointer<PhoenixCollectionNative> handle,
+);
 
 /// Native signature for `phoenix_collection_upsert`.
-typedef CollectionUpsertNative =
-    Int32 Function(
-      Pointer<PhoenixCollectionNative> handle,
-      Pointer<Utf8> docsJson,
-      Pointer<Float> vectors,
-      Size vectorsLen,
-    );
+typedef CollectionUpsertNative = Int32 Function(
+  Pointer<PhoenixCollectionNative> handle,
+  Pointer<Utf8> docsJson,
+  Pointer<Float> vectors,
+  Size vectorsLen,
+);
 
 /// Dart signature for `phoenix_collection_upsert`.
-typedef CollectionUpsertDart =
-    int Function(
-      Pointer<PhoenixCollectionNative> handle,
-      Pointer<Utf8> docsJson,
-      Pointer<Float> vectors,
-      int vectorsLen,
-    );
+typedef CollectionUpsertDart = int Function(
+  Pointer<PhoenixCollectionNative> handle,
+  Pointer<Utf8> docsJson,
+  Pointer<Float> vectors,
+  int vectorsLen,
+);
+
+/// Native signature for transactional collection replacement.
+typedef CollectionReplaceNative = Int32 Function(
+  Pointer<PhoenixCollectionNative> handle,
+  Pointer<Utf8> filter,
+  Pointer<Utf8> documents,
+  Pointer<Float> vectors,
+  Size length,
+  Pointer<Uint64> replaced,
+);
+
+/// Dart signature for transactional collection replacement.
+typedef CollectionReplaceDart = int Function(
+  Pointer<PhoenixCollectionNative> handle,
+  Pointer<Utf8> filter,
+  Pointer<Utf8> documents,
+  Pointer<Float> vectors,
+  int length,
+  Pointer<Uint64> replaced,
+);
 
 /// Native signature for `phoenix_collection_delete` and `_count`.
-typedef CollectionJsonCountNative =
-    Int32 Function(
-      Pointer<PhoenixCollectionNative> handle,
-      Pointer<Utf8> json,
-      Pointer<Uint64> outCount,
-    );
+typedef CollectionJsonCountNative = Int32 Function(
+  Pointer<PhoenixCollectionNative> handle,
+  Pointer<Utf8> json,
+  Pointer<Uint64> outCount,
+);
 
 /// Dart signature for `phoenix_collection_delete` and `_count`.
-typedef CollectionJsonCountDart =
-    int Function(
-      Pointer<PhoenixCollectionNative> handle,
-      Pointer<Utf8> json,
-      Pointer<Uint64> outCount,
-    );
+typedef CollectionJsonCountDart = int Function(
+  Pointer<PhoenixCollectionNative> handle,
+  Pointer<Utf8> json,
+  Pointer<Uint64> outCount,
+);
 
 /// Native signature for `phoenix_collection_get`.
-typedef CollectionGetNative =
-    Int32 Function(
-      Pointer<PhoenixCollectionNative> handle,
-      Pointer<Utf8> id,
-      Int32 withVector,
-      Pointer<Pointer<Utf8>> outJson,
-    );
+typedef CollectionGetNative = Int32 Function(
+  Pointer<PhoenixCollectionNative> handle,
+  Pointer<Utf8> id,
+  Int32 withVector,
+  Pointer<Pointer<Utf8>> outJson,
+);
 
 /// Dart signature for `phoenix_collection_get`.
-typedef CollectionGetDart =
-    int Function(
-      Pointer<PhoenixCollectionNative> handle,
-      Pointer<Utf8> id,
-      int withVector,
-      Pointer<Pointer<Utf8>> outJson,
-    );
+typedef CollectionGetDart = int Function(
+  Pointer<PhoenixCollectionNative> handle,
+  Pointer<Utf8> id,
+  int withVector,
+  Pointer<Pointer<Utf8>> outJson,
+);
 
 /// Native signature for `phoenix_collection_search`.
-typedef CollectionSearchNative =
-    Int32 Function(
-      Pointer<PhoenixCollectionNative> handle,
-      Pointer<Utf8> requestJson,
-      Pointer<Float> query,
-      Size queryLen,
-      Pointer<Pointer<Utf8>> outJson,
-    );
+typedef CollectionSearchNative = Int32 Function(
+  Pointer<PhoenixCollectionNative> handle,
+  Pointer<Utf8> requestJson,
+  Pointer<Float> query,
+  Size queryLen,
+  Pointer<Pointer<Utf8>> outJson,
+);
 
 /// Dart signature for `phoenix_collection_search`.
-typedef CollectionSearchDart =
-    int Function(
-      Pointer<PhoenixCollectionNative> handle,
-      Pointer<Utf8> requestJson,
-      Pointer<Float> query,
-      int queryLen,
-      Pointer<Pointer<Utf8>> outJson,
-    );
+typedef CollectionSearchDart = int Function(
+  Pointer<PhoenixCollectionNative> handle,
+  Pointer<Utf8> requestJson,
+  Pointer<Float> query,
+  int queryLen,
+  Pointer<Pointer<Utf8>> outJson,
+);
 
 /// Native signature for `phoenix_collection_list`.
-typedef CollectionListNative =
-    Int32 Function(
-      Pointer<PhoenixCollectionNative> handle,
-      Pointer<Utf8> filterJson,
-      Uint64 limit,
-      Pointer<Utf8> after,
-      Pointer<Pointer<Utf8>> outJson,
-    );
+typedef CollectionListNative = Int32 Function(
+  Pointer<PhoenixCollectionNative> handle,
+  Pointer<Utf8> filterJson,
+  Uint64 limit,
+  Pointer<Utf8> after,
+  Pointer<Pointer<Utf8>> outJson,
+);
 
 /// Dart signature for `phoenix_collection_list`.
-typedef CollectionListDart =
-    int Function(
-      Pointer<PhoenixCollectionNative> handle,
-      Pointer<Utf8> filterJson,
-      int limit,
-      Pointer<Utf8> after,
-      Pointer<Pointer<Utf8>> outJson,
-    );
+typedef CollectionListDart = int Function(
+  Pointer<PhoenixCollectionNative> handle,
+  Pointer<Utf8> filterJson,
+  int limit,
+  Pointer<Utf8> after,
+  Pointer<Pointer<Utf8>> outJson,
+);
 
 /// Native signature for `phoenix_collection_list_ex`.
-typedef CollectionListExNative =
-    Int32 Function(
-      Pointer<PhoenixCollectionNative> handle,
-      Pointer<Utf8> filterJson,
-      Uint64 limit,
-      Pointer<Utf8> after,
-      Int32 reverse,
-      Pointer<Pointer<Utf8>> outJson,
-    );
+typedef CollectionListExNative = Int32 Function(
+  Pointer<PhoenixCollectionNative> handle,
+  Pointer<Utf8> filterJson,
+  Uint64 limit,
+  Pointer<Utf8> after,
+  Int32 reverse,
+  Pointer<Pointer<Utf8>> outJson,
+);
 
 /// Dart signature for `phoenix_collection_list_ex`.
-typedef CollectionListExDart =
-    int Function(
-      Pointer<PhoenixCollectionNative> handle,
-      Pointer<Utf8> filterJson,
-      int limit,
-      Pointer<Utf8> after,
-      int reverse,
-      Pointer<Pointer<Utf8>> outJson,
-    );
+typedef CollectionListExDart = int Function(
+  Pointer<PhoenixCollectionNative> handle,
+  Pointer<Utf8> filterJson,
+  int limit,
+  Pointer<Utf8> after,
+  int reverse,
+  Pointer<Pointer<Utf8>> outJson,
+);
 
 /// Native signature for `phoenix_collection_compact`.
-typedef CollectionCompactNative =
-    Int32 Function(
-      Pointer<PhoenixCollectionNative> handle,
-      Pointer<Uint64> outReclaimed,
-    );
+typedef CollectionCompactNative = Int32 Function(
+  Pointer<PhoenixCollectionNative> handle,
+  Pointer<Uint64> outReclaimed,
+);
 
 /// Dart signature for `phoenix_collection_compact`.
-typedef CollectionCompactDart =
-    int Function(
-      Pointer<PhoenixCollectionNative> handle,
-      Pointer<Uint64> outReclaimed,
-    );
+typedef CollectionCompactDart = int Function(
+  Pointer<PhoenixCollectionNative> handle,
+  Pointer<Uint64> outReclaimed,
+);
 
 /// Native signature for `phoenix_collection_backup`.
-typedef CollectionBackupNative =
-    Int32 Function(Pointer<PhoenixCollectionNative> handle, Pointer<Utf8> dir);
+typedef CollectionBackupNative = Int32 Function(
+  Pointer<PhoenixCollectionNative> handle,
+  Pointer<Utf8> dir,
+);
 
 /// Dart signature for `phoenix_collection_backup`.
-typedef CollectionBackupDart =
-    int Function(Pointer<PhoenixCollectionNative> handle, Pointer<Utf8> dir);
+typedef CollectionBackupDart = int Function(
+  Pointer<PhoenixCollectionNative> handle,
+  Pointer<Utf8> dir,
+);
 
 /// Native signature for `phoenix_collection_stats`.
-typedef CollectionStatsNative =
-    Int32 Function(
-      Pointer<PhoenixCollectionNative> handle,
-      Pointer<Pointer<Utf8>> outJson,
-    );
+typedef CollectionStatsNative = Int32 Function(
+  Pointer<PhoenixCollectionNative> handle,
+  Pointer<Pointer<Utf8>> outJson,
+);
 
 /// Dart signature for `phoenix_collection_stats`.
-typedef CollectionStatsDart =
-    int Function(
-      Pointer<PhoenixCollectionNative> handle,
-      Pointer<Pointer<Utf8>> outJson,
-    );
+typedef CollectionStatsDart = int Function(
+  Pointer<PhoenixCollectionNative> handle,
+  Pointer<Pointer<Utf8>> outJson,
+);
 
 /// Native signature for `phoenix_collection_flush`.
-typedef CollectionFlushNative =
-    Int32 Function(Pointer<PhoenixCollectionNative> handle);
+typedef CollectionFlushNative = Int32 Function(
+  Pointer<PhoenixCollectionNative> handle,
+);
 
 /// Dart signature for `phoenix_collection_flush`.
-typedef CollectionFlushDart =
-    int Function(Pointer<PhoenixCollectionNative> handle);
+typedef CollectionFlushDart = int Function(
+  Pointer<PhoenixCollectionNative> handle,
+);
 
 /// Native signature for `phoenix_collection_open_count`.
 typedef CollectionOpenCountNative = Uint32 Function();
@@ -321,6 +331,12 @@ class PhoenixCollectionBindings {
           ),
       closePtr = base.library.lookup<NativeFunction<CollectionCloseNative>>(
         'phoenix_collection_close',
+      );
+
+  /// Transactional collection replacement. Resolved when first used.
+  late final CollectionReplaceDart replaceWhere = base.library
+      .lookupFunction<CollectionReplaceNative, CollectionReplaceDart>(
+        'phoenix_collection_replace_where',
       );
 
   /// Loads the bindings through [PhoenixBindings.load]'s library search and

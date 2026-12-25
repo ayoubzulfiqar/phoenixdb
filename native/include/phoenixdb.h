@@ -811,6 +811,16 @@ void phoenix_collection_close(PhoenixCollectionHandle *handle);
 int phoenix_collection_upsert(PhoenixCollectionHandle *handle, const char *docs_json, const float *vectors, uintptr_t vectors_len);
 
 /**
+ * Atomically replaces the documents selected by a JSON filter.
+ * `out_replaced` receives the number of previous documents matched.
+ *
+ * # Safety
+ * Both JSON pointers must be NUL-terminated. The float buffer must be
+ * readable for its declared length and `out_replaced` must be writable.
+ */
+int phoenix_collection_replace_where(PhoenixCollectionHandle *handle, const char *filter_json, const char *docs_json, const float *vectors, uintptr_t vectors_len, uint64_t *out_replaced);
+
+/**
  * Deletes documents; `ids_json` is a JSON array of ids. `*out_deleted`
  * (optional) receives how many existed.
  *

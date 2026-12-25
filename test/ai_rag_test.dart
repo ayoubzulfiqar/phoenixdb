@@ -233,6 +233,20 @@ void main() {
       );
     });
 
+    test('concurrent ingests publish only one version of a document', () async {
+      await Future.wait([
+        rag.ingest(RagDocument('handbook', 'first version ' * 40)),
+        rag.ingest(RagDocument('handbook', 'second version ' * 12)),
+      ]);
+      final chunks = kb.list(filter: Filter.eq('doc_id', 'handbook'));
+      expect(chunks, isNotEmpty);
+      expect(
+        chunks.every((chunk) => chunk.text!.contains('first')) ||
+            chunks.every((chunk) => chunk.text!.contains('second')),
+        isTrue,
+      );
+    });
+
     test('streams the answer with sources up front', () async {
       await rag.ingest(const RagDocument('handbook', handbook));
       final stream = await rag.askStream('vacation days?');
@@ -254,6 +268,26 @@ void main() {
   });
 
   group('SemanticCache', () {
+    test('wrapped cache separates token budgets and system messages', () async {
+      final kb = PhoenixCollection.open('${dir.path}/scope', dimensions: 256);
+      try {
+        final fake = FakeChat((_, _) => 'An answer.');
+        final model = SemanticCache(
+          store: kb.asStore(),
+          embedder: HashingEmbedder(),
+        ).wrap(fake);
+        const prompt = [ChatMessage.user('What is the capital of France?')];
+        await model.complete(prompt, maxTokens: 30, system: 'A');
+        await model.complete(prompt, maxTokens: 60, system: 'A');
+        await model.complete(prompt, maxTokens: 60, system: 'B');
+        final cached = await model.complete(prompt, maxTokens: 60, system: 'B');
+        expect(fake.calls, hasLength(3));
+        expect(cached.stopReason, 'cache_hit');
+      } finally {
+        kb.close();
+      }
+    });
+
     test('serves similar prompts, respects namespaces and TTL', () async {
       final kb = PhoenixCollection.open(
         '${dir.path}/cache',

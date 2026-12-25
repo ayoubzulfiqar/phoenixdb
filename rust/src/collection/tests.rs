@@ -1000,3 +1000,39 @@ fn failed_backup_leaves_existing_destination_untouched() {
         Some(vec![1.0, 0.0])
     );
 }
+
+#[test]
+fn replacing_a_filtered_set_is_one_transaction() {
+    let dir = tempfile::tempdir().unwrap();
+    let c = open(dir.path(), 2);
+    let scope = Filter::parse(&json!({"source": "one"})).unwrap();
+    c.upsert(&[
+        doc("old", "old", json!({"source": "one"}), Some(vec![1.0, 0.0])),
+        doc("other", "other", json!({"source": "two"}), None),
+    ])
+    .unwrap();
+    assert!(
+        c.replace_where(&scope, &[doc("bad", "bad", json!({}), Some(vec![1.0]))])
+            .is_err()
+    );
+    assert!(c.get("old", true).unwrap().is_some());
+    assert_eq!(
+        c.replace_where(
+            &scope,
+            &[doc(
+                "new",
+                "new",
+                json!({"source": "one"}),
+                Some(vec![0.0, 1.0])
+            )]
+        )
+        .unwrap(),
+        1
+    );
+    assert!(c.get("old", true).unwrap().is_none());
+    assert!(c.get("other", true).unwrap().is_some());
+    assert_eq!(
+        c.get("new", true).unwrap().unwrap().vector,
+        Some(vec![0.0, 1.0])
+    );
+}

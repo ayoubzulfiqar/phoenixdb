@@ -429,7 +429,13 @@ abstract interface class DocumentStore {
   });
 }
 
-class _SyncStore implements DocumentStore {
+/// A store that can replace a filtered set in a single transaction.
+abstract interface class AtomicDocumentStore implements DocumentStore {
+  /// Replaces documents matching [filter] and returns how many matched.
+  Future<int> replaceWhere(Filter filter, List<Document> documents);
+}
+
+class _SyncStore implements AtomicDocumentStore {
   final PhoenixCollection _c;
   _SyncStore(this._c);
 
@@ -439,6 +445,10 @@ class _SyncStore implements DocumentStore {
   @override
   Future<void> upsert(List<Document> documents) =>
       Future.sync(() => _c.upsert(documents));
+
+  @override
+  Future<int> replaceWhere(Filter filter, List<Document> documents) =>
+      Future.sync(() => _c.replaceWhere(filter, documents));
 
   @override
   Future<int> delete(Iterable<String> ids) => Future.sync(() => _c.delete(ids));
@@ -782,7 +792,14 @@ class PhoenixCollection implements Finalizable {
   /// Inserts or replaces [documents] atomically: all land or none do. A
   /// repeated id is applied in order (the last wins).
   void upsert(List<Document> documents) {
-    if (documents.isEmpty) return;
+    if (documents.isNotEmpty) _writeDocuments(documents, null);
+  }
+
+  /// Replaces documents matching [filter] in one transaction.
+  int replaceWhere(Filter filter, List<Document> documents) =>
+      _writeDocuments(documents, filter);
+
+  int _writeDocuments(List<Document> documents, Filter? filter) {
     var floats = 0;
     for (final d in documents) {
       final v = d.vector;
@@ -807,7 +824,22 @@ class PhoenixCollection implements Finalizable {
           }
         }
       }
-      _check(_b.upsert(_h, docs, vectors, floats), 'upsert');
+      if (filter == null) {
+        _check(_b.upsert(_h, docs, vectors, floats), 'upsert');
+        return 0;
+      }
+      final predicate = _encode(filter.json, 'filter');
+      final replaced = calloc<Uint64>();
+      try {
+        _check(
+          _b.replaceWhere(_h, predicate, docs, vectors, floats, replaced),
+          'replaceWhere',
+        );
+        return replaced.value;
+      } finally {
+        malloc.free(predicate);
+        calloc.free(replaced);
+      }
     } finally {
       if (docs != null) malloc.free(docs);
       if (vectors != nullptr) calloc.free(vectors);
@@ -1059,7 +1091,7 @@ class PhoenixCollection implements Finalizable {
 
   /// This collection as a [DocumentStore], for the AI toolkit. Calls still
   /// run on the calling isolate; use [AsyncPhoenixCollection] from UI code.
-  DocumentStore asStore() => _SyncStore(this);
+  AtomicDocumentStore asStore() => _SyncStore(this);
 
   /// Closes the collection. Idempotent.
   void close() {

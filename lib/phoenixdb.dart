@@ -101,7 +101,8 @@ export 'src/collection.dart'
         CollectionStats,
         CollectionReport,
         CollectionWatcher,
-        DocumentStore;
+        DocumentStore,
+        AtomicDocumentStore;
 export 'src/collection_isolate.dart' show AsyncPhoenixCollection;
 export 'src/watch.dart'
     show Change, ChangeKind, ChangeWatcher, CollectionChange;

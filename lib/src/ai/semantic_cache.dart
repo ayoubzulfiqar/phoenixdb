@@ -56,9 +56,13 @@ class SemanticCache {
     }
   }
 
-  Filter _scope() => Filter.and([
+  Filter _scope(String? identity) => Filter.and([
     Filter.eq('kind', 'semantic-cache'),
     Filter.eq('namespace', namespace),
+    if (identity == null)
+      Filter.exists('request_scope', false)
+    else
+      Filter.eq('request_scope', _id('', identity)),
     if (ttl != null)
       Filter.gte(
         'created_at',
@@ -78,7 +82,9 @@ class SemanticCache {
   }
 
   /// The cached response for a prompt similar to [prompt], or `null`.
-  Future<String?> lookup(String prompt) async {
+  Future<String?> lookup(String prompt) => _lookup(prompt, null);
+
+  Future<String?> _lookup(String prompt, String? identity) async {
     // `document`, matching [put]: this compares a prompt with stored prompts,
     // not a query with documents. An asymmetric embedder (Voyage and friends)
     // gives a text different vectors per purpose, so mixing them here would
@@ -87,7 +93,7 @@ class SemanticCache {
     final found = await store.query(
       CollectionQuery(
         vector: vector,
-        filter: _scope(),
+        filter: _scope(identity),
         k: 1,
         includeText: false,
       ),
@@ -101,7 +107,9 @@ class SemanticCache {
       return null;
     }
     final response = best.metadata?['response'];
-    if (response is! String || response.isEmpty) {
+    if (response is! String ||
+        response.isEmpty ||
+        best.metadata?['request_identity'] != identity) {
       misses++;
       return null;
     }
@@ -112,17 +120,25 @@ class SemanticCache {
   /// Stores [response] as the answer to [prompt].
   ///
   /// An empty response is not stored: it would be served forever as a hit.
-  Future<void> put(String prompt, String response) async {
+  Future<void> put(String prompt, String response) =>
+      _put(prompt, response, null);
+
+  Future<void> _put(String prompt, String response, String? identity) async {
     if (response.isEmpty) return;
     final vector = await embedder.embedOne(prompt);
     await store.upsert([
       Document(
-        _id(namespace, prompt),
+        _id(
+          namespace,
+          identity == null ? prompt : jsonEncode([identity, prompt]),
+        ),
         metadata: {
           'kind': 'semantic-cache',
           'namespace': namespace,
           'prompt': prompt,
           'response': response,
+          if (identity != null) 'request_scope': _id('', identity),
+          'request_identity': ?identity,
           'created_at': DateTime.now().millisecondsSinceEpoch,
         },
         vector: vector,
@@ -162,12 +178,27 @@ class CachedChatModel implements ChatModel {
   @override
   String get model => inner.model;
 
-  static String _render(List<ChatMessage> messages, String? system) {
+  (String, String)? _key(
+    List<ChatMessage> messages,
+    String? system,
+    int? maxTokens,
+  ) {
+    if (messages.any(
+      (m) => m.toolCalls.isNotEmpty || m.toolResults.isNotEmpty,
+    )) {
+      return null;
+    }
     final (sys, rest) = splitSystem(messages, system);
-    return [
-      if (sys != null) 'system: $sys',
-      for (final m in rest) '${m.role.name}: ${m.content}',
-    ].join('\n');
+    final prompt = jsonEncode([
+      for (final message in rest) [message.role.name, message.content],
+    ]);
+    final identity = jsonEncode([
+      inner.runtimeType.toString(),
+      inner.model,
+      sys,
+      maxTokens,
+    ]);
+    return (prompt, identity);
   }
 
   @override
@@ -176,8 +207,8 @@ class CachedChatModel implements ChatModel {
     String? system,
     int? maxTokens,
   }) async {
-    final key = _render(messages, system);
-    final cached = await cache.lookup(key);
+    final key = _key(messages, system, maxTokens);
+    final cached = key == null ? null : await cache._lookup(key.$1, key.$2);
     if (cached != null) {
       return ChatResponse(cached, stopReason: 'cache_hit', model: inner.model);
     }
@@ -187,7 +218,9 @@ class CachedChatModel implements ChatModel {
       maxTokens: maxTokens,
     );
     // Truncated answers are not worth replaying.
-    if (!response.truncated) await cache.put(key, response.text);
+    if (!response.truncated && key != null) {
+      await cache._put(key.$1, response.text, key.$2);
+    }
     return response;
   }
 
@@ -197,8 +230,8 @@ class CachedChatModel implements ChatModel {
     String? system,
     int? maxTokens,
   }) async* {
-    final key = _render(messages, system);
-    final cached = await cache.lookup(key);
+    final key = _key(messages, system, maxTokens);
+    final cached = key == null ? null : await cache._lookup(key.$1, key.$2);
     if (cached != null) {
       yield cached;
       return;
@@ -218,7 +251,9 @@ class CachedChatModel implements ChatModel {
     } finally {
       // Only a stream that ran to completion is worth replaying: a truncated
       // or failed one would be served to every similar prompt from now on.
-      if (complete) await cache.put(key, text.toString());
+      if (complete && key != null) {
+        await cache._put(key.$1, text.toString(), key.$2);
+      }
     }
   }
 

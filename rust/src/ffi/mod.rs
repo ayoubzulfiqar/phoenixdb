@@ -32,8 +32,8 @@ pub use collection_ffi::{
     phoenix_collection_compact, phoenix_collection_count, phoenix_collection_delete,
     phoenix_collection_flush, phoenix_collection_get, phoenix_collection_list,
     phoenix_collection_list_ex, phoenix_collection_open, phoenix_collection_open_count,
-    phoenix_collection_search, phoenix_collection_stats, phoenix_collection_upsert,
-    phoenix_collection_verify,
+    phoenix_collection_replace_where, phoenix_collection_search, phoenix_collection_stats,
+    phoenix_collection_upsert, phoenix_collection_verify,
 };
 
 pub use vector_ffi::{

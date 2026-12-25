@@ -1,6 +1,7 @@
 /// Retrieval-augmented generation over a PhoenixDB collection.
 library;
 
+import 'dart:async';
 import 'dart:convert';
 import 'dart:typed_data';
 
@@ -197,13 +198,10 @@ class RagPipeline {
 
   /// Ingests documents (embedding all their chunks in batched calls) and
   /// returns the total chunk count. Re-ingesting a document replaces it:
-  /// new chunks are written first, then stale ones removed, so the document
-  /// never disappears in between.
-  ///
-  /// A repeated id within one call is applied once, with the last version
-  /// winning. Very large batches are written in slices, so a failure partway
-  /// through can leave a document holding chunks from both versions — retry
-  /// the same call to converge.
+  /// collections publish the new chunks and remove stale chunks in one
+  /// transaction. A repeated id is applied once, with the last version winning.
+  /// Custom stores without atomic replacement serialize writes through the
+  /// same store instance, and an interrupted write can be retried.
   Future<int> ingestAll(Iterable<RagDocument> documents) async {
     // A repeated id in one batch would otherwise leave a mixture of both
     // versions: the pruning pass cannot tell which chunks belong to which.
@@ -248,34 +246,70 @@ class RagPipeline {
           vector: vectors[i],
         ),
     ];
-    // Upsert in slices to keep individual transactions moderate.
-    for (var i = 0; i < chunks.length; i += 256) {
-      await store.upsert(
-        chunks.sublist(i, i + 256 < chunks.length ? i + 256 : chunks.length),
-      );
+    final destination = store;
+    if (destination is AtomicDocumentStore) {
+      if (docs.isNotEmpty) {
+        await destination.replaceWhere(
+          Filter.inList('doc_id', [for (final document in docs) document.id]),
+          chunks,
+        );
+      }
+      return chunks.length;
     }
-    // Pruned per document, against that document's own fresh ids.
-    final freshByDoc = <String, Set<String>>{};
-    for (var i = 0; i < pending.length; i++) {
-      freshByDoc.putIfAbsent(pending[i].$1.id, () => {}).add(chunks[i].id);
+
+    return _serializeFallback(() async {
+      for (var i = 0; i < chunks.length; i += 256) {
+        await store.upsert(
+          chunks.sublist(i, i + 256 < chunks.length ? i + 256 : chunks.length),
+        );
+      }
+      // Pruned per document, against that document's own fresh ids.
+      final freshByDoc = <String, Set<String>>{};
+      for (var i = 0; i < pending.length; i++) {
+        freshByDoc.putIfAbsent(pending[i].$1.id, () => {}).add(chunks[i].id);
+      }
+      for (final d in docs) {
+        final fresh = freshByDoc[d.id] ?? const <String>{};
+        final existing = await store.list(filter: Filter.eq('doc_id', d.id));
+        final stale = [
+          for (final c in existing)
+            if (!fresh.contains(c.id)) c.id,
+        ];
+        if (stale.isNotEmpty) await store.delete(stale);
+      }
+      return chunks.length;
+    });
+  }
+
+  static final _fallbackWrites = Expando<Future<void>>();
+
+  Future<T> _serializeFallback<T>(Future<T> Function() body) async {
+    final previous = _fallbackWrites[store];
+    final done = Completer<void>();
+    _fallbackWrites[store] = done.future;
+    try {
+      if (previous != null) await previous;
+      return await body();
+    } finally {
+      done.complete();
+      if (identical(_fallbackWrites[store], done.future)) {
+        _fallbackWrites[store] = null;
+      }
     }
-    for (final d in docs) {
-      final fresh = freshByDoc[d.id] ?? const <String>{};
-      final existing = await store.list(filter: Filter.eq('doc_id', d.id));
-      final stale = [
-        for (final c in existing)
-          if (!fresh.contains(c.id)) c.id,
-      ];
-      if (stale.isNotEmpty) await store.delete(stale);
-    }
-    return chunks.length;
   }
 
   /// Removes a document's chunks; returns how many were removed.
   Future<int> remove(String documentId) async {
-    final existing = await store.list(filter: Filter.eq('doc_id', documentId));
-    if (existing.isEmpty) return 0;
-    return store.delete([for (final c in existing) c.id]);
+    final filter = Filter.eq('doc_id', documentId);
+    final destination = store;
+    if (destination is AtomicDocumentStore) {
+      return destination.replaceWhere(filter, const []);
+    }
+    return _serializeFallback(() async {
+      final existing = await store.list(filter: filter);
+      if (existing.isEmpty) return 0;
+      return store.delete([for (final c in existing) c.id]);
+    });
   }
 
   /// The chunks most relevant to [question].
@@ -291,6 +325,8 @@ class RagPipeline {
       question,
       purpose: EmbedPurpose.query,
     );
+    final pending = _fallbackWrites[store];
+    if (pending != null) await pending;
     final hits = await store.query(
       CollectionQuery(
         vector: vector,

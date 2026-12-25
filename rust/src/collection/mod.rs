@@ -594,7 +594,7 @@ impl Collection {
     /// metric is an error rather than a silent reinterpretation.
     pub fn open(dir: impl AsRef<Path>, options: CollectionOptions) -> Result<Self> {
         let dir = dir.as_ref().to_path_buf();
-        std::fs::create_dir_all(&dir)?;
+        crate::fsutil::create_dir_all_durable(&dir)?;
         let db = Database::open(
             dir.join("docs.pdb"),
             Options {
@@ -1153,8 +1153,20 @@ impl Collection {
     /// Inserts or replaces documents, atomically: every document lands or
     /// none does.
     pub fn upsert(&self, docs: &[Document]) -> Result<()> {
-        if docs.is_empty() {
-            return Ok(());
+        self.write_documents(docs, None).map(|_| ())
+    }
+
+    /// Atomically deletes documents matching `filter` and writes `docs`.
+    ///
+    /// Returns the number of previous documents matched, including ids
+    /// present in the replacement.
+    pub fn replace_where(&self, filter: &Filter, docs: &[Document]) -> Result<u64> {
+        self.write_documents(docs, Some(filter))
+    }
+
+    fn write_documents(&self, docs: &[Document], replace: Option<&Filter>) -> Result<u64> {
+        if docs.is_empty() && replace.is_none() {
+            return Ok(0);
         }
         // Validate everything before touching storage.
         let mut prepared = Vec::with_capacity(docs.len());
@@ -1215,8 +1227,21 @@ impl Collection {
         let _turn = self.db.serialize_writes();
         let txn = self.db.begin(false)?;
         let mut references = Vec::new();
+        let mut removed = Vec::new();
         let staged = (|| -> Result<()> {
             let mut counters = self.counters(txn)?;
+            if let Some(filter) = replace {
+                let ids = match self.filter_ids(txn, Some(filter))? {
+                    Some(ids) => ids,
+                    None => self.all_ids(txn)?,
+                };
+                for id in ids {
+                    if let Some(old) = self.record_in(txn, &id)? {
+                        self.stage_delete(txn, &id, &old, &mut counters)?;
+                        removed.push(id);
+                    }
+                }
+            }
             for (index, (doc, flat, terms, record, encoded)) in prepared.iter().enumerate() {
                 if last[doc.id.as_str()] != index {
                     continue;
@@ -1285,6 +1310,13 @@ impl Collection {
             // generations so recovery can follow the durable reference.
             return Err(error);
         }
+        for id in &removed {
+            if let Some(old) = refs.set(id, None)
+                && let Some(engine) = &self.vectors
+            {
+                let _ = engine.remove(&old);
+            }
+        }
         for (doc, reference) in references {
             if let Some(old) = refs.set(&doc.id, reference)
                 && let Some(engine) = &self.vectors
@@ -1292,7 +1324,7 @@ impl Collection {
                 let _ = engine.remove(&old);
             }
         }
-        Ok(())
+        Ok(removed.len() as u64)
     }
 
     fn unindex(&self, txn: u64, id: &str, old: &DocRecord, counters: &mut Counters) -> Result<()> {
@@ -1317,6 +1349,20 @@ impl Collection {
         Ok(())
     }
 
+    fn stage_delete(
+        &self,
+        txn: u64,
+        id: &str,
+        old: &DocRecord,
+        counters: &mut Counters,
+    ) -> Result<()> {
+        self.unindex(txn, id, old, counters)?;
+        for prefix in [DOC, IDS, VECTOR_REF] {
+            remove_if_present(&self.db, txn, &key(prefix, &[id.as_bytes()]))?;
+        }
+        Ok(())
+    }
+
     /// Deletes documents by id; returns how many existed.
     pub fn delete(&self, ids: &[&str]) -> Result<u64> {
         let mut refs = self.vector_refs.write();
@@ -1329,10 +1375,7 @@ impl Collection {
                 let Some(old) = self.record_in(txn, id)? else {
                     continue;
                 };
-                self.unindex(txn, id, &old, &mut counters)?;
-                remove_if_present(&self.db, txn, &key(DOC, &[id.as_bytes()]))?;
-                remove_if_present(&self.db, txn, &key(IDS, &[id.as_bytes()]))?;
-                remove_if_present(&self.db, txn, &key(VECTOR_REF, &[id.as_bytes()]))?;
+                self.stage_delete(txn, id, &old, &mut counters)?;
                 removed.push((*id).to_string());
             }
             self.db

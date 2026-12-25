@@ -298,79 +298,118 @@ pub unsafe extern "C" fn phoenix_collection_upsert(
         // SAFETY: handle validity is the caller's obligation.
         let c = PhoenixCollectionHandle::validate(handle)?;
         // SAFETY: caller guarantees a NUL-terminated string.
-        let Some(Value::Array(items)) = (unsafe { json_arg(docs_json, "docs_json") })? else {
-            return Err(Error::invalid(
-                "docs_json must be a JSON array of documents",
-            ));
-        };
-        // SAFETY: length-checked inside before any read.
+        let items = unsafe { json_arg(docs_json, "docs_json") }?;
         let floats = unsafe { floats_arg(vectors, vectors_len, MAX_UPSERT_FLOATS) }?;
-        let dim = c.dim();
-        let mut offset = 0usize;
-        let mut docs = Vec::with_capacity(items.len());
-        for item in items {
-            let Value::Object(mut map) = item else {
-                return Err(Error::invalid("each document must be a JSON object"));
-            };
-            let id = match map.remove("id") {
-                Some(Value::String(s)) => s,
-                _ => return Err(Error::invalid("each document needs a string `id`")),
-            };
-            let text = match map.remove("text") {
-                None | Some(Value::Null) => None,
-                Some(Value::String(s)) => Some(s),
-                Some(_) => {
-                    return Err(Error::invalid(format!(
-                        "document `{id}`: `text` must be a string"
-                    )));
-                }
-            };
-            let metadata = map.remove("metadata").unwrap_or(Value::Null);
-            let has_vector = match map.remove("has_vector") {
-                None | Some(Value::Bool(false)) => false,
-                Some(Value::Bool(true)) => true,
-                Some(_) => {
-                    return Err(Error::invalid(format!(
-                        "document `{id}`: `has_vector` must be a boolean"
-                    )));
-                }
-            };
-            if let Some(extra) = map.keys().next() {
+        c.upsert(&decode_documents(items, floats, c.dim())?)
+    })
+}
+
+/// Atomically replaces the documents selected by a JSON filter.
+/// `out_replaced` receives the number of previous documents matched.
+///
+/// # Safety
+/// Both JSON pointers must be NUL-terminated. The float buffer must be
+/// readable for its declared length and `out_replaced` must be writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn phoenix_collection_replace_where(
+    handle: *mut PhoenixCollectionHandle,
+    filter_json: *const c_char,
+    docs_json: *const c_char,
+    vectors: *const f32,
+    vectors_len: usize,
+    out_replaced: *mut u64,
+) -> c_int {
+    guard(|| {
+        if out_replaced.is_null() {
+            return Err(Error::invalid("out_replaced is null"));
+        }
+        unsafe { *out_replaced = 0 };
+        let collection = PhoenixCollectionHandle::validate(handle)?;
+        let filter = unsafe { json_arg(filter_json, "filter_json") }?
+            .ok_or_else(|| Error::invalid("filter_json is required"))?;
+        let filter = crate::collection::Filter::parse(&filter)?;
+        let items = unsafe { json_arg(docs_json, "docs_json") }?;
+        let floats = unsafe { floats_arg(vectors, vectors_len, MAX_UPSERT_FLOATS) }?;
+        let docs = decode_documents(items, floats, collection.dim())?;
+        unsafe { *out_replaced = collection.replace_where(&filter, &docs)? };
+        Ok(())
+    })
+}
+
+fn decode_documents(
+    items: Option<Value>,
+    floats: &[f32],
+    dim: usize,
+) -> Result<Vec<Document>, Error> {
+    let Some(Value::Array(items)) = items else {
+        return Err(Error::invalid(
+            "docs_json must be a JSON array of documents",
+        ));
+    };
+    let mut offset = 0usize;
+    let mut docs = Vec::with_capacity(items.len());
+    for item in items {
+        let Value::Object(mut map) = item else {
+            return Err(Error::invalid("each document must be a JSON object"));
+        };
+        let id = match map.remove("id") {
+            Some(Value::String(s)) => s,
+            _ => return Err(Error::invalid("each document needs a string `id`")),
+        };
+        let text = match map.remove("text") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) => Some(s),
+            Some(_) => {
                 return Err(Error::invalid(format!(
-                    "document `{id}`: unknown field `{extra}`"
+                    "document `{id}`: `text` must be a string"
                 )));
             }
-            let vector = if has_vector {
-                if dim == 0 {
-                    return Err(Error::invalid("this collection has no vectors"));
-                }
-                let end = offset + dim;
-                let Some(slice) = floats.get(offset..end) else {
-                    return Err(Error::invalid(format!(
-                        "the vector buffer holds {} floats, too few for the documents given",
-                        floats.len()
-                    )));
-                };
-                offset = end;
-                Some(slice.to_vec())
-            } else {
-                None
-            };
-            docs.push(Document {
-                id,
-                text,
-                metadata,
-                vector,
-            });
-        }
-        if offset != floats.len() {
+        };
+        let metadata = map.remove("metadata").unwrap_or(Value::Null);
+        let has_vector = match map.remove("has_vector") {
+            None | Some(Value::Bool(false)) => false,
+            Some(Value::Bool(true)) => true,
+            Some(_) => {
+                return Err(Error::invalid(format!(
+                    "document `{id}`: `has_vector` must be a boolean"
+                )));
+            }
+        };
+        if let Some(extra) = map.keys().next() {
             return Err(Error::invalid(format!(
-                "the vector buffer holds {} floats but the documents use {offset}",
-                floats.len()
+                "document `{id}`: unknown field `{extra}`"
             )));
         }
-        c.upsert(&docs)
-    })
+        let vector = if has_vector {
+            if dim == 0 {
+                return Err(Error::invalid("this collection has no vectors"));
+            }
+            let end = offset + dim;
+            let Some(slice) = floats.get(offset..end) else {
+                return Err(Error::invalid(format!(
+                    "the vector buffer holds {} floats, too few for the documents given",
+                    floats.len()
+                )));
+            };
+            offset = end;
+            Some(slice.to_vec())
+        } else {
+            None
+        };
+        docs.push(Document {
+            id,
+            text,
+            metadata,
+            vector,
+        });
+    }
+    if offset != floats.len() {
+        return Err(Error::invalid(format!(
+            "the vector buffer holds {} floats but the documents use {offset}",
+            floats.len()
+        )));
+    }
+    Ok(docs)
 }
 
 /// Deletes documents; `ids_json` is a JSON array of ids. `*out_deleted`

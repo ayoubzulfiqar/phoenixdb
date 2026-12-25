@@ -23,6 +23,7 @@ import 'worker.dart';
 
 enum _Op {
   upsert,
+  replaceWhere,
   delete,
   get,
   query,
@@ -83,6 +84,8 @@ Object? _execute(PhoenixCollection c, _Request r) {
     case _Op.upsert:
       c.upsert(r.a! as List<Document>);
       return null;
+    case _Op.replaceWhere:
+      return c.replaceWhere(r.a! as Filter, r.b! as List<Document>);
     case _Op.delete:
       return c.delete(r.a! as List<String>);
     case _Op.get:
@@ -138,7 +141,7 @@ void _main(_Boot boot) => serveWorker<PhoenixCollection>(
 ///
 /// Calls are served in order; if the worker dies, pending and later calls
 /// fail instead of hanging.
-class AsyncPhoenixCollection implements DocumentStore {
+class AsyncPhoenixCollection implements AtomicDocumentStore {
   final WorkerClient _worker;
   final int _dimensions;
   final Set<WatchSession> _watchers = {};
@@ -247,6 +250,20 @@ class AsyncPhoenixCollection implements DocumentStore {
   @override
   Future<void> upsert(List<Document> documents) async {
     if (documents.isEmpty) return;
+    _validateDocuments(documents);
+    await _send(_Request(_Op.upsert, List<Document>.of(documents)));
+  }
+
+  /// Replaces documents matching [filter] in one transaction.
+  @override
+  Future<int> replaceWhere(Filter filter, List<Document> documents) async {
+    _validateDocuments(documents);
+    return await _send(
+      _Request(_Op.replaceWhere, filter, List<Document>.of(documents)),
+    ) as int;
+  }
+
+  void _validateDocuments(List<Document> documents) {
     for (final d in documents) {
       _checkVector(d.vector, 'documents["${d.id}"].vector');
       final metadata = d.metadata;
@@ -261,7 +278,6 @@ class AsyncPhoenixCollection implements DocumentStore {
         }
       }
     }
-    await _send(_Request(_Op.upsert, List<Document>.of(documents)));
   }
 
   /// Inserts or replaces one document.

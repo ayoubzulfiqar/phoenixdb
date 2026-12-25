@@ -13,6 +13,8 @@ fn main() {
 
     println!("cargo:rerun-if-changed=src/ffi/mod.rs");
     println!("cargo:rerun-if-changed=src/ffi/vector_ffi.rs");
+    println!("cargo:rerun-if-changed=src/ffi/collection_ffi.rs");
+    println!("cargo:rerun-if-changed=src/ffi/watch_ffi.rs");
     println!("cargo:rerun-if-changed=src/vector/mod.rs");
     println!("cargo:rerun-if-changed=src/vector/distance.rs");
     println!("cargo:rerun-if-changed=src/lib.rs");
