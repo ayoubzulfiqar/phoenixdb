@@ -30,6 +30,22 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
+// Keep saturating arithmetic on the Rust 1.89 API surface.
+fn update_saturating(counter: &AtomicU64, update: impl Fn(u64) -> u64) {
+    let mut current = counter.load(Ordering::Relaxed);
+    loop {
+        match counter.compare_exchange_weak(
+            current,
+            update(current),
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        ) {
+            Ok(_) => return,
+            Err(observed) => current = observed,
+        }
+    }
+}
+
 /// Number of buckets in a [`Histogram`].
 ///
 /// With a 1 µs base and doubling boundaries, 32 buckets span 1 µs to ~1.2 hours,
@@ -121,11 +137,7 @@ impl Gauge {
     /// Subtracts `n`, saturating at zero.
     #[inline]
     pub fn sub(&self, n: u64) {
-        let _ = self
-            .value
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
-                Some(v.saturating_sub(n))
-            });
+        update_saturating(&self.value, |value| value.saturating_sub(n));
     }
 
     /// Current value.
@@ -197,21 +209,9 @@ impl Histogram {
         self.count.fetch_add(1, Ordering::Relaxed);
         // Saturate rather than wrap: one absurd sample (`u64::MAX` through the
         // public API) must not turn the sum — and the mean — into garbage.
-        let _ = self
-            .sum_micros
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |s| {
-                Some(s.saturating_add(micros))
-            });
-        let _ = self
-            .min_micros
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |m| {
-                (micros < m).then_some(micros)
-            });
-        let _ = self
-            .max_micros
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |m| {
-                (micros > m).then_some(micros)
-            });
+        update_saturating(&self.sum_micros, |sum| sum.saturating_add(micros));
+        self.min_micros.fetch_min(micros, Ordering::Relaxed);
+        self.max_micros.fetch_max(micros, Ordering::Relaxed);
     }
 
     /// Records the elapsed time of `duration`.

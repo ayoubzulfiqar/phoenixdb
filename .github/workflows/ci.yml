@@ -18,6 +18,14 @@ env:
   RUSTFLAGS: -D warnings
 
 jobs:
+  msrv:
+    name: Rust 1.89 compatibility
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.89.0
+      - run: cargo +1.89.0 check --locked --manifest-path rust/Cargo.toml --all-targets --features full
+
   # --------------------------------------------------------------------------
   # Fast feedback: lint, format, and the full Rust + Dart test suites.
   # --------------------------------------------------------------------------
@@ -31,7 +39,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.101.0
         with:
           components: clippy, rustfmt
 
@@ -208,7 +216,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.101.0
         with:
           targets: ${{ matrix.triple }}
 
@@ -257,7 +265,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.101.0
         with:
           targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android,i686-linux-android
 
