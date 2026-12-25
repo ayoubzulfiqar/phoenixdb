@@ -539,7 +539,14 @@ impl VectorStore {
             return Err(Error::Closed);
         };
         let total = HEADER_LEN + self.count * self.stride;
-        let out = File::create(destination)?;
+        let out = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(destination)?;
+        lock_exclusive(&out, destination)?;
+        out.set_len(total as u64)?;
         let mut at = 0usize;
         let mut buffer = vec![0u8; 1 << 20];
         while at < total {

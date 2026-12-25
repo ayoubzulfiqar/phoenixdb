@@ -162,6 +162,8 @@ impl HnswParams {
     }
 }
 
+pub(super) const MAX_SEARCH_BEAM: usize = 4096;
+
 /// One node's adjacency lists, indexed by level.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct Node {
@@ -696,7 +698,13 @@ impl HnswGraph {
         let Some(entry) = self.entry else {
             return Vec::new();
         };
-        let ef = ef.unwrap_or(self.params.ef_search).max(k).min(4096);
+        if k > MAX_SEARCH_BEAM {
+            return self.brute_force_where(k, source, accept);
+        }
+        let ef = ef
+            .unwrap_or(self.params.ef_search)
+            .max(k)
+            .min(MAX_SEARCH_BEAM);
 
         let mut current = entry;
         let mut current_distance = source.to_query(current);

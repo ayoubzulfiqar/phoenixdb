@@ -630,11 +630,21 @@ pub fn validate_vector(vector: &[f32], dim: usize) -> Result<()> {
             vector.len()
         )));
     }
-    if let Some(position) = vector.iter().position(|v| !v.is_finite()) {
-        return Err(Error::invalid(format!(
-            "vector component {position} is not finite ({})",
-            vector[position]
-        )));
+    let mut norm_squared = 0.0;
+    for (position, &value) in vector.iter().enumerate() {
+        if !value.is_finite() {
+            return Err(Error::invalid(format!(
+                "vector component {position} is not finite ({value})"
+            )));
+        }
+        norm_squared += f64::from(value) * f64::from(value);
+    }
+    // Any two accepted vectors must have a squared L2 distance that can
+    // accumulate in f32 even when they point in completely opposite directions.
+    if norm_squared > f64::from(f32::MAX) / 8.0 {
+        return Err(Error::invalid(
+            "vector magnitude exceeds the finite distance range",
+        ));
     }
     Ok(())
 }
@@ -807,6 +817,7 @@ mod tests {
         assert!(validate_vector(&[1.0, 2.0, 3.0, 4.0], 3).is_err());
         assert!(validate_vector(&[1.0, f32::NAN, 3.0], 3).is_err());
         assert!(validate_vector(&[1.0, f32::INFINITY, 3.0], 3).is_err());
+        assert!(validate_vector(&[f32::MAX, 0.0, 0.0], 3).is_err());
     }
 
     #[test]

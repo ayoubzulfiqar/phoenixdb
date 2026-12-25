@@ -47,7 +47,7 @@ pub use hnsw::HnswParams;
 pub use store::{MAX_ID_LEN, VectorRecord, VectorStore};
 
 use crate::error::{Error, Result};
-use hnsw::{DistanceSource, HnswGraph};
+use hnsw::{DistanceSource, HnswGraph, MAX_SEARCH_BEAM};
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -140,6 +140,7 @@ pub struct VectorEngine {
     path: PathBuf,
     /// Set by [`VectorEngine::simulate_crash`]: skip the save in `Drop`.
     pub(crate) crashed: bool,
+    _path_lease: std::fs::File,
 }
 
 /// Adapts the store to the graph's [`DistanceSource`], holding one query.
@@ -206,10 +207,12 @@ impl VectorEngine {
 
         let path = path.as_ref().to_path_buf();
 
-        // A `.compact` file is a compaction that crashed before its atomic
-        // rename: the original store is intact and authoritative.
+        if let Some(parent) = path.parent() {
+            crate::fsutil::create_dir_all_durable(parent)?;
+        }
+        let path_lease = crate::fsutil::lock_path(&path)?;
+        // Clean up staging files from versions that used a fixed name.
         let _ = std::fs::remove_file(Self::compact_path(&path));
-
         let mut store = VectorStore::open(&path, dim, metric)?;
         let mut ids: HashMap<String, u32> =
             HashMap::with_capacity(options.max_elements.min(1 << 20).max(store.len()));
@@ -276,6 +279,7 @@ impl VectorEngine {
             options,
             path,
             crashed: false,
+            _path_lease: path_lease,
         })
     }
 
@@ -289,9 +293,9 @@ impl VectorEngine {
 
     /// Path of the temporary file a compaction builds.
     fn compact_path(vector_path: &Path) -> PathBuf {
-        let mut s = vector_path.as_os_str().to_os_string();
-        s.push(".compact");
-        PathBuf::from(s)
+        let mut name = vector_path.as_os_str().to_os_string();
+        name.push(".compact");
+        PathBuf::from(name)
     }
 
     /// Reads a snapshot, returning `None` when it is absent or unusable.
@@ -491,7 +495,8 @@ impl VectorEngine {
     /// recall and more work. Passing `None` uses the configured default.
     ///
     /// Collections below [`BRUTE_FORCE_THRESHOLD`] live vectors are scanned
-    /// exhaustively, so a small index returns exact results.
+    /// exhaustively, so a small index returns exact results. Requests above
+    /// the HNSW beam ceiling also fall back to exact search.
     pub fn search(&self, query: &[f32], k: usize, ef: Option<usize>) -> Result<Vec<VectorMatch>> {
         distance::validate_vector(query, self.dim)?;
         if k == 0 {
@@ -631,7 +636,7 @@ impl VectorEngine {
         let widened = ef
             .unwrap_or(self.options.hnsw.ef_search)
             .max(k.saturating_mul(4))
-            .min(4096);
+            .min(MAX_SEARCH_BEAM);
         let found = inner.graph.search_where(k, Some(widened), source, accept);
         if found.len() >= k {
             return found;
@@ -764,9 +769,8 @@ impl VectorEngine {
             std::fs::create_dir_all(parent)?;
         }
 
-        let mut temporary = target.as_os_str().to_os_string();
-        temporary.push(".tmp");
-        let temporary = PathBuf::from(temporary);
+        let staging = crate::fsutil::StagingDir::beside(&target)?;
+        let temporary = staging.path().join("index.hnsw");
         {
             use std::io::Write;
             let mut file = std::fs::File::create(&temporary)?;
@@ -777,7 +781,7 @@ impl VectorEngine {
         // (MoveFileExW with REPLACE_EXISTING on Windows): a crash leaves the
         // old snapshot or the new one, never neither.
         std::fs::rename(&temporary, &target)?;
-        crate::fsutil::sync_parent_dir(&target);
+        crate::fsutil::try_sync_parent_dir(&target)?;
         Ok(())
     }
 
@@ -789,13 +793,21 @@ impl VectorEngine {
     /// reading it.
     pub fn copy_to(&self, destination: impl AsRef<Path>) -> Result<()> {
         let destination = destination.as_ref();
+        let staging = crate::fsutil::StagingDir::beside(destination)?;
+        let _lease = crate::fsutil::lock_path(destination)?;
+        let scratch = staging.path().join("vectors.pvec");
         let mut inner = self.inner.write();
         inner.store.sync()?;
-        inner.store.copy_to(destination)?;
-        // The graph is written straight to its place beside the copy rather
-        // than copied, so the pair always matches.
-        let snapshot = Self::snapshot_path(destination);
-        self.save_locked(&mut inner, Some(&snapshot))
+        inner.store.copy_to(&scratch)?;
+        let scratch_snapshot = Self::snapshot_path(&scratch);
+        self.save_locked(&mut inner, Some(&scratch_snapshot))?;
+        std::fs::rename(&scratch, destination)?;
+        crate::fsutil::try_sync_parent_dir(destination)?;
+        // A graph is a cache. If publication stops here, the verified prefix
+        // check causes the next open to rebuild from the complete data file.
+        std::fs::rename(&scratch_snapshot, Self::snapshot_path(destination))?;
+        crate::fsutil::try_sync_parent_dir(destination)?;
+        Ok(())
     }
 
     /// Syncs the vector file without writing a snapshot.
@@ -825,8 +837,8 @@ impl VectorEngine {
             survivors.push((record.id, record.vector, record.norm));
         }
 
-        let temporary = Self::compact_path(&self.path);
-        let _ = std::fs::remove_file(&temporary);
+        let staging = crate::fsutil::StagingDir::beside(&self.path)?;
+        let temporary = staging.path().join("compact.pvec");
 
         let mut rebuilt = VectorStore::open(&temporary, self.dim, self.metric)?;
         let mut graph = HnswGraph::new(self.options.hnsw)?;
@@ -846,28 +858,21 @@ impl VectorEngine {
             rebuilt.sync()
         })();
         rebuilt.close();
-        if let Err(e) = built {
-            let _ = std::fs::remove_file(&temporary);
-            return Err(e);
-        }
+        built?;
 
-        // Swap: release the live store (its mapping and file lock — Windows
-        // cannot replace a mapped or open file), then atomically rename the
-        // rebuilt file over it. A crash before the rename leaves the old
-        // store (and a stray `.compact`, removed on the next open); after it,
-        // the new one. Never neither.
+        // Windows cannot replace a mapped file. The path lease keeps the
+        // index owned while its data handle is closed for the atomic swap.
         inner.store.close();
         if let Err(e) = std::fs::rename(&temporary, &self.path) {
             // The original is untouched: reopen it and report.
             inner.store = VectorStore::open(&self.path, self.dim, self.metric)?;
-            let _ = std::fs::remove_file(&temporary);
             return Err(Error::Io(e));
         }
-        crate::fsutil::sync_parent_dir(&self.path);
         inner.store = VectorStore::open(&self.path, self.dim, self.metric)?;
         inner.graph = graph;
         inner.ids = ids;
         inner.live = survivors.len();
+        crate::fsutil::try_sync_parent_dir(&self.path)?;
         // Snapshot now, so the next open does not rebuild the new graph.
         self.save_locked(&mut inner, None)?;
         Ok(dead)
