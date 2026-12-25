@@ -5,7 +5,6 @@ import 'dart:convert';
 import 'dart:typed_data';
 
 import 'isolate_worker.dart';
-import 'kv.dart';
 import 'phoenixdb_base.dart';
 import 'prefs_codec.dart';
 
@@ -248,41 +247,49 @@ class PhoenixPrefs {
   ///
   /// With an allow-list, only allowed keys are returned. Keys that are not
   /// valid UTF-8 (written through the raw byte API) are skipped.
-  Future<Set<String>> getKeys() async {
-    _ensureOpen();
+  Future<Set<String>> getKeys() => _readSnapshot((txn) async {
     final keys = <String>{};
-    await for (final entry in _db.entries()) {
+    await for (final entry in _db.entries(txnId: txn)) {
       final key = _decodeKey(entry.key);
       if (key != null && _allowed(key)) keys.add(key);
     }
     return keys;
-  }
+  });
 
   /// Every stored preference, decoded to its natural Dart type.
   ///
-  /// Throws [PhoenixDecodeException] if a value is not a tagged preference
-  /// (for example, bytes written through the raw [database] API).
-  Future<Map<String, Object>> getAll() async {
-    _ensureOpen();
+  /// Throws [PhoenixDecodeException] if a value is not a tagged preference.
+  Future<Map<String, Object>> getAll() => _readSnapshot((txn) async {
     final out = <String, Object>{};
-    await for (final entry in _db.entries()) {
+    await for (final entry in _db.entries(txnId: txn)) {
       final key = _decodeKey(entry.key);
       if (key == null || !_allowed(key)) continue;
       out[key] = PrefCodec.decodeDynamic(key, entry.value);
     }
     return out;
+  });
+
+  Future<T> _readSnapshot<T>(Future<T> Function(int) read) async {
+    _ensureOpen();
+    final txn = await _db.beginTransaction(readOnly: true);
+    try {
+      return await read(txn);
+    } finally {
+      if (!_db.isClosed) await _db.rollback(txn);
+    }
   }
 
-  /// Removes every preference (only allowed keys, with an allow-list) in one
-  /// atomic write.
+  /// Removes the allowed preferences in one snapshot transaction.
   Future<void> clear() async {
     _ensureOpen();
-    final batch = WriteBatch();
-    await for (final entry in _db.entries()) {
-      final key = _decodeKey(entry.key);
-      if (key != null && _allowed(key)) batch.deleteIfExists(entry.key);
-    }
-    await _db.write(batch);
+    await _db.transaction((txn) async {
+      await for (final entry in _db.entries(txnId: txn)) {
+        final key = _decodeKey(entry.key);
+        if (key != null && _allowed(key)) {
+          await _db.delete(entry.key, txnId: txn);
+        }
+      }
+    });
   }
 
   bool _allowed(String key) => _allowList?.contains(key) ?? true;
@@ -295,10 +302,18 @@ class PhoenixPrefs {
     }
   }
 
-  /// Number of stored entries.
-  Future<int> count() {
+  /// Number of stored entries visible through this facade.
+  Future<int> count() async {
     _ensureOpen();
-    return _db.count();
+    final allowed = _allowList;
+    if (allowed == null) return _db.count();
+    return _readSnapshot((txn) async {
+      var count = 0;
+      for (final key in allowed) {
+        if (await _db.get(_k(key), txnId: txn) != null) count++;
+      }
+      return count;
+    });
   }
 
   /// Flushes pending work and truncates the write-ahead log.

@@ -283,6 +283,23 @@ void main() {
       expect(prefs.isClosed, isTrue);
     });
 
+    test('count, enumeration and clear respect the allow-list', () async {
+      final db = await AsyncPhoenixDB.open('${dir.path}/allow-only.pdb');
+      try {
+        final all = PhoenixPrefs.wrap(db);
+        final scoped = PhoenixPrefs.wrap(db, allowList: {'visible', 'missing'});
+        await all.setMany({'visible': 1, 'hidden': 2});
+        expect(await scoped.count(), 1);
+        expect(await scoped.getKeys(), {'visible'});
+        expect(await scoped.getAll(), {'visible': 1});
+        await scoped.clear();
+        expect(await scoped.count(), 0);
+        expect(await all.getInt('hidden'), 2);
+      } finally {
+        await db.close();
+      }
+    });
+
     test('wrap borrows without closing the database', () async {
       final db = await AsyncPhoenixDB.open('${dir.path}/shared.pdb');
       try {

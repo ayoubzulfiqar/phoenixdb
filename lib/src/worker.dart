@@ -94,37 +94,39 @@ void serveWorker<T>(
 /// Client side of a supervised worker.
 class WorkerClient {
   final SendPort _commands;
-  final ReceivePort _responses = ReceivePort();
-  final ReceivePort _exit;
+  final ReceivePort _responses;
   final ReceivePort _errors;
   final Map<int, Completer<Object?>> _pending = {};
   final String _what;
   int _nextId = 1;
   bool _closed = false;
+  Future<void>? _closing;
   PhoenixException? _dead;
 
-  WorkerClient._(this._commands, this._exit, this._errors, this._what) {
-    _responses.listen((message) {
-      if (message is! _Reply) return;
-      final completer = _pending.remove(message.id);
-      if (completer == null) return;
-      if (message.error != null) {
-        completer.completeError(
-          PhoenixException(message.status ?? -1, message.error!),
-        );
-      } else {
-        completer.complete(message.result);
-      }
-    });
+  WorkerClient._(this._commands, this._responses, this._errors, this._what) {
     _errors.listen((message) {
       final detail = message is List && message.isNotEmpty
           ? message.first
           : message;
       _fail(PhoenixException(-1, '$_what worker crashed: $detail'));
     });
-    _exit.listen((_) {
+  }
+
+  void _receive(Object? message) {
+    if (message == null) {
       _fail(PhoenixException(-1, '$_what worker isolate exited'));
-    });
+      return;
+    }
+    if (message is! _Reply) return;
+    final completer = _pending.remove(message.id);
+    if (completer == null) return;
+    if (message.error != null) {
+      completer.completeError(
+        PhoenixException(message.status ?? -1, message.error!),
+      );
+    } else {
+      completer.complete(message.result);
+    }
   }
 
   /// Spawns [entry] with the boot message built by [boot] (which receives
@@ -136,33 +138,33 @@ class WorkerClient {
     required String what,
   }) async {
     final ready = ReceivePort();
-    final exit = ReceivePort();
+    final responses = ReceivePort();
     final errors = ReceivePort();
-    final Isolate isolate;
+    final exitedDuringOpen = Completer<Object?>();
+    void Function(Object?) receive = (message) {
+      if (message == null && !exitedDuringOpen.isCompleted) {
+        exitedDuringOpen.complete(null);
+      }
+    };
+    responses.listen((message) => receive(message));
     try {
-      // `onExit` also targets `ready`: a worker that dies before reporting
-      // delivers null there instead of leaving this await hanging.
-      isolate = await Isolate.spawn(
+      await Isolate.spawn(
         entry,
         boot(ready.sendPort),
         debugName: debugName,
-        onExit: ready.sendPort,
+        onExit: responses.sendPort,
         onError: errors.sendPort,
       );
     } catch (_) {
       ready.close();
-      exit.close();
+      responses.close();
       errors.close();
       rethrow;
     }
-    // Registered before the worker can finish opening, so any later death is
-    // reported to the client.
-    isolate.addOnExitListener(exit.sendPort);
-
-    final first = await ready.first;
+    final first = await Future.any([ready.first, exitedDuringOpen.future]);
     ready.close();
-    if (first is! SendPort) {
-      exit.close();
+    if (first is! SendPort || exitedDuringOpen.isCompleted) {
+      responses.close();
       errors.close();
       final failure = first is WorkerBootFailure
           ? first
@@ -172,35 +174,48 @@ class WorkerClient {
         'failed to open $what: ${failure.message}',
       );
     }
-    return WorkerClient._(first, exit, errors, what);
+    final client = WorkerClient._(first, responses, errors, what);
+    receive = client._receive;
+    return client;
   }
 
   /// Whether the client was closed or the worker died.
-  bool get isClosed => _closed || _dead != null;
+  bool get isClosed => _closed || _dead != null || _closing != null;
 
   /// Sends [request] and completes with the worker's result.
   Future<Object?> call(Object? request) {
     final dead = _dead;
     if (dead != null) return Future.error(dead);
-    if (_closed) {
+    if (isClosed) {
       return Future.error(PhoenixException(-2, '$_what is closed'));
     }
+    return _send(request);
+  }
+
+  Future<Object?> _send(Object? request) {
     final id = _nextId++;
     final completer = Completer<Object?>();
     _pending[id] = completer;
-    _commands.send(_Call(id, request, _responses.sendPort));
+    try {
+      _commands.send(_Call(id, request, _responses.sendPort));
+    } catch (error, stack) {
+      _pending.remove(id);
+      completer.completeError(error, stack);
+    }
     return completer.future;
   }
 
   /// Sends the final [request] and releases the client. Idempotent.
-  Future<void> close(Object? request) async {
+  Future<void> close(Object? request) => _closing ??= _close(request);
+
+  Future<void> _close(Object? request) async {
     if (_closed) return;
     if (_dead != null) {
       _closed = true;
       return;
     }
     try {
-      await call(request);
+      await _send(request);
     } finally {
       _closed = true;
       final error = PhoenixException(
@@ -226,7 +241,6 @@ class WorkerClient {
 
   void _shutdownPorts() {
     _responses.close();
-    _exit.close();
     _errors.close();
   }
 }
