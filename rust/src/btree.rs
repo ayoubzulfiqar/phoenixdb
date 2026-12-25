@@ -643,6 +643,77 @@ impl BTree {
         Ok(())
     }
 
+    /// Calls `f` for the same range as [`BTree::range_iter`] in descending order.
+    pub fn range_iter_reverse<F>(
+        &self,
+        pager: &Pager,
+        lo: Bound<&[u8]>,
+        hi: Bound<&[u8]>,
+        mut f: F,
+    ) -> Result<()>
+    where
+        F: FnMut(Vec<u8>, Vec<u8>) -> Result<bool>,
+    {
+        let mut next = pager.meta().root;
+        let mut upper = hi;
+        let mut path = Vec::new();
+        let mut guard = LeafChainGuard::new(pager);
+        loop {
+            let leaf = loop {
+                let page = pager.read_page(next)?;
+                if page.is_leaf() {
+                    break page;
+                }
+                if path.len() >= MAX_DEPTH {
+                    return Err(Error::corrupt("B+Tree depth exceeded 64 levels (cycle?)"));
+                }
+                let slot = match upper {
+                    Bound::Included(key) | Bound::Excluded(key) => child_slot_for(&page, key)?,
+                    Bound::Unbounded => page.num_keys() as usize,
+                };
+                next = child_at(&page, slot)?;
+                path.push((page.page_id(), slot));
+            };
+            guard.step()?;
+            let end = match upper {
+                Bound::Unbounded => leaf.num_keys() as usize,
+                Bound::Included(key) => match leaf.search(key)? {
+                    Ok(index) => index + 1,
+                    Err(index) => index,
+                },
+                Bound::Excluded(key) => match leaf.search(key)? {
+                    Ok(index) | Err(index) => index,
+                },
+            };
+            for index in (0..end).rev() {
+                let key = leaf.cell_key(index)?;
+                let past_start = match lo {
+                    Bound::Unbounded => false,
+                    Bound::Included(bound) => key < bound,
+                    Bound::Excluded(bound) => key <= bound,
+                };
+                if past_start {
+                    return Ok(());
+                }
+                let cell = leaf.leaf_cell(index)?;
+                let key = cell.key.clone();
+                let value = Self::cell_value(pager, cell)?;
+                if !f(key, value)? {
+                    return Ok(());
+                }
+            }
+            upper = Bound::Unbounded;
+            while path.last().is_some_and(|(_, slot)| *slot == 0) {
+                path.pop();
+            }
+            let Some((parent, slot)) = path.last_mut() else {
+                return Ok(());
+            };
+            *slot -= 1;
+            next = child_at(&pager.read_page(*parent)?, *slot)?;
+        }
+    }
+
     /// Number of live keys in the tree.
     pub fn len(&self, pager: &Pager) -> Result<u64> {
         let mut count = 0u64;

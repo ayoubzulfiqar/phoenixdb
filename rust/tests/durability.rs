@@ -670,3 +670,45 @@ fn rebuilding_preserves_the_commit_and_transaction_clocks() {
     database.put_auto(b"one", b"last").unwrap();
     assert!(database.stats().commit_ts > before);
 }
+
+#[test]
+fn reverse_scan_merges_tree_commits_and_private_writes_across_pages() {
+    let dir = tempfile::tempdir().unwrap();
+    let database = Database::open(dir.path().join("reverse.pdb"), Options::default()).unwrap();
+    database
+        .write_batch(|batch| {
+            for value in 0..400u32 {
+                batch.put(&value.to_be_bytes(), &[42; 60])?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    database.checkpoint().unwrap();
+    database.delete_auto(&396u32.to_be_bytes()).unwrap();
+    let txn = database.begin(false).unwrap();
+    database.delete(txn, &398u32.to_be_bytes()).unwrap();
+    database
+        .insert(txn, &397u32.to_be_bytes(), b"replacement")
+        .unwrap();
+    let mut seen = Vec::new();
+    database
+        .scan_txn_reverse(
+            txn,
+            std::ops::Bound::Included(&4u32.to_be_bytes()),
+            std::ops::Bound::Excluded(&400u32.to_be_bytes()),
+            |key, value| {
+                seen.push((u32::from_be_bytes(key.try_into().unwrap()), value));
+                Ok(true)
+            },
+        )
+        .unwrap();
+    let expected: Vec<_> = (4..400)
+        .rev()
+        .filter(|key| *key != 396 && *key != 398)
+        .collect();
+    assert_eq!(
+        seen.iter().map(|(key, _)| *key).collect::<Vec<_>>(),
+        expected
+    );
+    assert_eq!(seen[1].1, b"replacement");
+}

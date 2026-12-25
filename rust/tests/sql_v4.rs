@@ -572,3 +572,19 @@ fn failed_statement_preserves_only_the_callers_earlier_writes() {
     sql.run("INSERT INTO t VALUES ('next')").unwrap();
     assert_eq!(sql.run("SELECT * FROM t").unwrap().row_count(), 2);
 }
+
+#[test]
+fn key_order_limit_and_offset_match_filtered_projection() {
+    let (_dir, db) = db();
+    run(&db, "CREATE TABLE t (id INTEGER PRIMARY KEY, n INTEGER)");
+    run(
+        &db,
+        "INSERT INTO t VALUES (1, 0), (2, 1), (3, 0), (4, 1), (5, 1)",
+    );
+    assert_eq!(
+        ints(&db, "SELECT id FROM t WHERE n = 1 LIMIT 1 OFFSET 1"),
+        vec![4]
+    );
+    assert_eq!(ints(&db, "SELECT id FROM t WHERE id = 4 LIMIT 1"), vec![4]);
+    assert!(ints(&db, "SELECT id FROM t WHERE id = 4 LIMIT 0").is_empty());
+}

@@ -105,6 +105,7 @@ impl Transaction {
 
 /// A key as a merged scan sees it: `Some(value)` or a tombstone (`None`).
 pub type OverlayEntry = (Vec<u8>, Option<Vec<u8>>);
+pub(crate) type OverlayRef<'a> = (&'a [u8], Option<&'a [u8]>);
 
 /// The multi-version store plus the transaction registry.
 ///
@@ -432,24 +433,71 @@ impl VersionStore {
         out
     }
 
-    /// What transaction `id` sees in memory for keys in `(lo, hi)`: committed
-    /// versions visible to its snapshot, overridden by its own writes.
+    /// What transaction `id` sees in memory for keys in `(lo, hi)`.
     pub fn txn_overlay(
         &self,
         id: u64,
         lo: Bound<&[u8]>,
         hi: Bound<&[u8]>,
     ) -> Result<Vec<OverlayEntry>> {
-        let txn = self.get(id)?;
-        let committed = self.overlay(txn.snapshot, lo, hi);
-        if txn.writes.is_empty() {
-            return Ok(committed);
-        }
-        let mut merged: BTreeMap<Vec<u8>, Option<Vec<u8>>> = committed.into_iter().collect();
-        for (key, w) in txn.writes.range::<[u8], _>((lo, hi)) {
-            merged.insert(key.clone(), w.as_value().map(<[u8]>::to_vec));
-        }
-        Ok(merged.into_iter().collect())
+        Ok(self
+            .overlay_iter(Some(id), lo, hi, false)?
+            .map(|(key, value)| (key.to_vec(), value.map(<[u8]>::to_vec)))
+            .collect())
+    }
+
+    pub(crate) fn overlay_iter<'a>(
+        &'a self,
+        id: Option<u64>,
+        lo: Bound<&[u8]>,
+        hi: Bound<&[u8]>,
+        reverse: bool,
+    ) -> Result<impl Iterator<Item = OverlayRef<'a>> + use<'a>> {
+        use std::cmp::Ordering;
+        let transaction = id.map(|id| self.get(id)).transpose()?;
+        let snapshot = transaction.map_or_else(|| self.current_ts(), |txn| txn.snapshot);
+        let mut chains = self.chains.range::<[u8], _>((lo, hi));
+        let mut committed = std::iter::from_fn(move || {
+            if reverse {
+                chains.next_back()
+            } else {
+                chains.next()
+            }
+        })
+        .filter_map(move |(key, chain)| {
+            let value = chain.iter().rev().find(|v| v.commit_ts <= snapshot)?;
+            Some((key.as_slice(), value.value.as_deref()))
+        })
+        .peekable();
+        let mut range = transaction.map(|txn| txn.writes.range::<[u8], _>((lo, hi)));
+        let mut writes = std::iter::from_fn(move || {
+            let range = range.as_mut()?;
+            let (key, write) = if reverse {
+                range.next_back()
+            } else {
+                range.next()
+            }?;
+            Some((key.as_slice(), write.as_value()))
+        })
+        .peekable();
+        Ok(std::iter::from_fn(move || {
+            match (committed.peek(), writes.peek()) {
+                (Some((a, _)), Some((b, _))) => {
+                    let order = a.cmp(b);
+                    let order = if reverse { order.reverse() } else { order };
+                    match order {
+                        Ordering::Less => committed.next(),
+                        Ordering::Greater => writes.next(),
+                        Ordering::Equal => {
+                            committed.next();
+                            writes.next()
+                        }
+                    }
+                }
+                (None, _) => writes.next(),
+                (_, None) => committed.next(),
+            }
+        }))
     }
 }
 

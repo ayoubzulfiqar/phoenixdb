@@ -83,7 +83,7 @@ use std::ops::Bound;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use txn::{OverlayEntry, VersionStore};
+use txn::VersionStore;
 use wal::{RecoveredOp, Wal};
 
 /// Tunable engine parameters.
@@ -146,14 +146,6 @@ struct Inner {
     next_auto_checkpoint: u64,
     /// The configured base threshold ([`Options::checkpoint_bytes`]).
     checkpoint_bytes: u64,
-}
-
-/// Where a scan starts: `lo`/`hi` bound the keys, and the overlay supplies the
-/// in-memory versions to merge over the tree.
-struct ScanPlan<'a> {
-    lo: Bound<&'a [u8]>,
-    hi: Bound<&'a [u8]>,
-    overlay: Vec<OverlayEntry>,
 }
 
 /// The embedded database handle.
@@ -720,16 +712,7 @@ impl Database {
     where
         F: FnMut(Vec<u8>, Vec<u8>) -> Result<bool>,
     {
-        let _timer = Timer::start(&self.metrics.scan_latency);
-        self.metrics.scans.increment();
-        let inner = self.inner.read();
-        let snapshot = inner.versions.current_ts();
-        let plan = ScanPlan {
-            lo,
-            hi,
-            overlay: inner.versions.overlay(snapshot, lo, hi),
-        };
-        Self::merge_scan(&inner, plan, f)
+        self.scan_ordered(None, lo, hi, false, f)
     }
 
     /// Streams the latest committed pairs whose key starts with `prefix`.
@@ -756,15 +739,52 @@ impl Database {
     where
         F: FnMut(Vec<u8>, Vec<u8>) -> Result<bool>,
     {
+        self.scan_ordered(Some(txn_id), lo, hi, false, f)
+    }
+
+    /// Streams a transaction's snapshot in descending key order.
+    pub fn scan_txn_reverse<F>(
+        &self,
+        txn_id: u64,
+        lo: Bound<&[u8]>,
+        hi: Bound<&[u8]>,
+        f: F,
+    ) -> Result<()>
+    where
+        F: FnMut(Vec<u8>, Vec<u8>) -> Result<bool>,
+    {
+        self.scan_ordered(Some(txn_id), lo, hi, true, f)
+    }
+
+    fn scan_ordered<F>(
+        &self,
+        txn: Option<u64>,
+        lo: Bound<&[u8]>,
+        hi: Bound<&[u8]>,
+        reverse: bool,
+        f: F,
+    ) -> Result<()>
+    where
+        F: FnMut(Vec<u8>, Vec<u8>) -> Result<bool>,
+    {
         let _timer = Timer::start(&self.metrics.scan_latency);
         self.metrics.scans.increment();
         let inner = self.inner.read();
-        let plan = ScanPlan {
-            lo,
-            hi,
-            overlay: inner.versions.txn_overlay(txn_id, lo, hi)?,
+        let empty = match (lo, hi) {
+            (Bound::Unbounded, _) | (_, Bound::Unbounded) => false,
+            (Bound::Included(a), Bound::Included(b)) => a > b,
+            (Bound::Included(a) | Bound::Excluded(a), Bound::Included(b) | Bound::Excluded(b)) => {
+                a >= b
+            }
         };
-        Self::merge_scan(&inner, plan, f)
+        if empty {
+            if let Some(id) = txn {
+                inner.versions.get(id)?;
+            }
+            return Ok(());
+        }
+        let overlay = inner.versions.overlay_iter(txn, lo, hi, reverse)?;
+        Self::merge_scan(&inner, lo, hi, reverse, overlay, f)
     }
 
     /// Collects up to `limit` pairs with keys in `(lo, hi)` (0 = no limit).
@@ -785,44 +805,57 @@ impl Database {
     /// Merges the tree's pairs in `(lo, hi)` with the overlay, in key order:
     /// an overlay entry replaces the tree's value for its key, and an overlay
     /// tombstone hides it.
-    fn merge_scan<F>(inner: &Inner, plan: ScanPlan<'_>, mut f: F) -> Result<()>
+    fn merge_scan<'a, F>(
+        inner: &Inner,
+        lo: Bound<&[u8]>,
+        hi: Bound<&[u8]>,
+        reverse: bool,
+        overlay: impl Iterator<Item = txn::OverlayRef<'a>>,
+        mut f: F,
+    ) -> Result<()>
     where
         F: FnMut(Vec<u8>, Vec<u8>) -> Result<bool>,
     {
-        let mut overlay = plan.overlay.into_iter().peekable();
+        let mut overlay = overlay.peekable();
         let mut stopped = false;
-        inner
-            .tree
-            .range_iter(&inner.pager, plan.lo, plan.hi, |key, value| {
-                // Overlay keys that sort before this tree key come first.
-                while let Some((ok, _)) = overlay.peek() {
-                    if ok.as_slice() >= key.as_slice() {
-                        break;
-                    }
-                    let (ok, ov) = overlay.next().expect("peeked");
-                    if let Some(v) = ov
-                        && !f(ok, v)?
-                    {
-                        stopped = true;
-                        return Ok(false);
-                    }
+        let visit = |key: Vec<u8>, value: Vec<u8>| {
+            while let Some((next, _)) = overlay.peek() {
+                let order = next.cmp(&key.as_slice());
+                if !(if reverse {
+                    order.is_gt()
+                } else {
+                    order.is_lt()
+                }) {
+                    break;
                 }
-                let emitted = match overlay.next_if(|(ok, _)| *ok == key) {
-                    Some((_, None)) => return Ok(true), // deleted in memory
-                    Some((ok, Some(v))) => f(ok, v)?,   // newer in memory
-                    None => f(key, value)?,
-                };
-                stopped = !emitted;
-                Ok(emitted)
-            })?;
-        if stopped {
-            return Ok(());
+                let (next, value) = overlay.next().expect("peeked");
+                if let Some(value) = value
+                    && !f(next.to_vec(), value.to_vec())?
+                {
+                    stopped = true;
+                    return Ok(false);
+                }
+            }
+            let emitted = match overlay.next_if(|(next, _)| *next == key.as_slice()) {
+                Some((_, None)) => return Ok(true),
+                Some((_, Some(value))) => f(key, value.to_vec())?,
+                None => f(key, value)?,
+            };
+            stopped = !emitted;
+            Ok(emitted)
+        };
+        if reverse {
+            inner.tree.range_iter_reverse(&inner.pager, lo, hi, visit)?;
+        } else {
+            inner.tree.range_iter(&inner.pager, lo, hi, visit)?;
         }
-        for (key, value) in overlay {
-            if let Some(v) = value
-                && !f(key, v)?
-            {
-                break;
+        if !stopped {
+            for (key, value) in overlay {
+                if let Some(value) = value
+                    && !f(key.to_vec(), value.to_vec())?
+                {
+                    break;
+                }
             }
         }
         Ok(())

@@ -623,6 +623,10 @@ impl Ctx<'_> {
                 .iter()
                 .any(|i| matches!(i, SelectItem::Aggregate { .. }));
 
+        if !aggregated && spec.order_by.is_empty() {
+            return self.select_in_key_order(&schema, spec, condition.as_ref());
+        }
+
         let mut rows: Vec<Row> = self
             .candidate_rows(&schema, spec.filter)?
             .into_iter()
@@ -669,6 +673,54 @@ impl Ctx<'_> {
         })
     }
 
+    fn select_in_key_order(
+        &self,
+        schema: &TableSchema,
+        spec: &SelectSpec<'_>,
+        condition: Option<&Cond>,
+    ) -> Result<QueryResult> {
+        let projection = project(schema, spec.items)?;
+        let mut rows = Vec::new();
+        let mut remaining_offset = spec.offset;
+        let limit = spec.limit.unwrap_or(usize::MAX);
+        let mut accept = |row: Row| {
+            if condition.is_none_or(|condition| condition.eval(&row.cells) == Some(true)) {
+                if remaining_offset > 0 {
+                    remaining_offset -= 1;
+                } else {
+                    rows.push(
+                        projection
+                            .iter()
+                            .map(|(column, _)| row.cells[*column].clone())
+                            .collect(),
+                    );
+                }
+            }
+            rows.len() < limit
+        };
+        if limit != 0 {
+            if let Some(indexed) = self.index_candidates(schema, spec.filter)? {
+                for (_, row) in indexed {
+                    if !accept(row) {
+                        break;
+                    }
+                }
+            } else {
+                let prefix = row_prefix(&schema.name);
+                let end = prefix_successor(&prefix);
+                let hi = end.as_deref().map_or(Bound::Unbounded, Bound::Excluded);
+                self.db
+                    .scan_txn(self.txn, Bound::Included(&prefix), hi, |_, value| {
+                        Ok(accept(Row::decode(&value)?))
+                    })?;
+            }
+        }
+        Ok(QueryResult::Rows {
+            columns: projection.into_iter().map(|(_, name)| name).collect(),
+            rows,
+        })
+    }
+
     /// Rows that can match `filter`: one index lookup for `pk = value`, a
     /// scan of the table otherwise.
     fn candidate_rows(
@@ -676,6 +728,17 @@ impl Ctx<'_> {
         schema: &TableSchema,
         filter: Option<&Expr>,
     ) -> Result<Vec<(Vec<u8>, Row)>> {
+        match self.index_candidates(schema, filter)? {
+            Some(rows) => Ok(rows),
+            None => self.scan_rows(&schema.name),
+        }
+    }
+
+    fn index_candidates(
+        &self,
+        schema: &TableSchema,
+        filter: Option<&Expr>,
+    ) -> Result<Option<Vec<(Vec<u8>, Row)>>> {
         if let (Some(pk), Some(Expr::Compare { left, op, right })) = (schema.primary_key, filter)
             && *op == ComparisonOp::Eq
             && self.pk_index_ready(&schema.name)?
@@ -690,10 +753,10 @@ impl Ctx<'_> {
             };
             if let Some(value) = value {
                 if value == Cell::Null {
-                    return Ok(Vec::new());
+                    return Ok(Some(Vec::new()));
                 }
                 let Some(id) = self.get(&pk_key(&schema.name, &value)?)? else {
-                    return Ok(Vec::new());
+                    return Ok(Some(Vec::new()));
                 };
                 let id = u64::from_be_bytes(
                     id.as_slice()
@@ -701,13 +764,13 @@ impl Ctx<'_> {
                         .map_err(|_| Error::corrupt("malformed primary-key index entry"))?,
                 );
                 let key = row_key(&schema.name, id);
-                return Ok(match self.get(&key)? {
+                return Ok(Some(match self.get(&key)? {
                     Some(bytes) => vec![(key, Row::decode(&bytes)?)],
                     None => Vec::new(),
-                });
+                }));
             }
         }
-        self.scan_rows(&schema.name)
+        Ok(None)
     }
 
     // ---- expressions --------------------------------------------------------

@@ -65,7 +65,7 @@ pub use filter::Filter;
 use filter::{Flattened, RangeOp, Scalar};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap};
 use std::ops::Bound;
 use std::path::{Path, PathBuf};
 
@@ -1080,69 +1080,53 @@ impl Collection {
         result
     }
 
-    /// The ids on one page, newest- or oldest-first.
-    ///
-    /// Without a filter this walks the id index straight from the cursor and
-    /// keeps at most `limit` ids in memory, so paging a large collection costs
-    /// the page rather than the collection. A filter has to be evaluated over
-    /// the whole set first, so that path materialises it.
+    /// Walks the requested order directly from the cursor. Equality filters
+    /// use their posting prefix, which is ordered by document id.
     fn page_ids(&self, txn: u64, options: &ListOptions<'_>) -> Result<Vec<String>> {
-        let limit = if options.limit == 0 {
-            usize::MAX
-        } else {
-            options.limit
+        let (prefix, check_metadata) = match options.filter {
+            None | Some(Filter::All) => (vec![IDS], None),
+            Some(Filter::Eq(field, value)) => {
+                let mut prefix = meta_prefix(field);
+                prefix.extend_from_slice(&value.encode());
+                (prefix, None)
+            }
+            Some(Filter::Exists(field, true)) => {
+                let mut prefix = meta_prefix(field);
+                prefix.push(PRESENT);
+                (prefix, None)
+            }
+            Some(other) => (vec![DOC], Some(other)),
         };
-        if let Some(ids) = self.filter_ids(txn, options.filter)? {
-            let range: Vec<&String> = match (options.after, options.reverse) {
-                (Some(a), false) => ids
-                    .range::<str, _>((Bound::Excluded(a), Bound::Unbounded))
-                    .collect(),
-                (Some(a), true) => ids
-                    .range::<str, _>((Bound::Unbounded, Bound::Excluded(a)))
-                    .rev()
-                    .collect(),
-                (None, false) => ids.iter().collect(),
-                (None, true) => ids.iter().rev().collect(),
-            };
-            return Ok(range.into_iter().take(limit).cloned().collect());
-        }
-
-        // Unfiltered: scan the id index itself.
-        let mut lo = vec![IDS];
-        let mut hi = prefix_successor(&[IDS]).unwrap_or_else(|| vec![IDS, 0xFF]);
-        match (options.after, options.reverse) {
-            (Some(a), false) => {
-                lo.extend_from_slice(a.as_bytes());
-                lo.push(0); // first key strictly after `a`
+        let end = prefix_successor(&prefix).expect("collection key prefix has a successor");
+        let after = options
+            .after
+            .map(|id| [prefix.as_slice(), id.as_bytes()].concat());
+        let mut lo = Bound::Included(prefix.as_slice());
+        let mut hi = Bound::Excluded(end.as_slice());
+        if let Some(after) = after.as_deref() {
+            if options.reverse {
+                hi = Bound::Excluded(after);
+            } else {
+                lo = Bound::Excluded(after);
             }
-            (Some(a), true) => {
-                hi = key(IDS, &[a.as_bytes()]); // exclusive upper bound
-            }
-            _ => {}
         }
-        let mut out: VecDeque<String> = VecDeque::new();
-        self.scan_suffixes(
-            txn,
-            Bound::Included(&lo),
-            Bound::Excluded(&hi),
-            1,
-            |suffix, _| {
-                out.push_back(String::from_utf8_lossy(suffix).into_owned());
-                // Forward: stop at a full page. Reverse: the page is the tail,
-                // so keep a sliding window of the last `limit` ids.
-                if out.len() > limit {
-                    if options.reverse {
-                        out.pop_front();
-                    } else {
-                        out.pop_back();
-                    }
+        let mut ids = Vec::new();
+        let visit = |key: Vec<u8>, value: Vec<u8>| {
+            if let Some(filter) = check_metadata {
+                let record: DocRecord = bincode::deserialize(&value)?;
+                if !filter.matches(&parse_metadata(&record.metadata)?) {
+                    return Ok(true);
                 }
-                Ok(())
-            },
-        )?;
-        let mut ids: Vec<String> = out.into();
+            }
+            let id = String::from_utf8(key[prefix.len()..].to_vec())
+                .map_err(|_| Error::corrupt("invalid UTF-8 collection id"))?;
+            ids.push(id);
+            Ok(options.limit == 0 || ids.len() < options.limit)
+        };
         if options.reverse {
-            ids.reverse();
+            self.db.scan_txn_reverse(txn, lo, hi, visit)?;
+        } else {
+            self.db.scan_txn(txn, lo, hi, visit)?;
         }
         Ok(ids)
     }
