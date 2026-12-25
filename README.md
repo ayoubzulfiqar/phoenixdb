@@ -62,7 +62,7 @@ The default build stays small for Flutter — it pulls in no heavy dependencies.
 Opt into what you need:
 
 ```toml
-phoenixdb = { version = "4.1", features = ["sql", "encryption"] }
+phoenixdb = { version = "5.0", features = ["sql", "encryption"] }
 ```
 
 | Flag | Adds |
@@ -148,7 +148,7 @@ Or add it to `pubspec.yaml`:
 
 ```yaml
 dependencies:
-  phoenixdb: ^4.1.1
+  phoenixdb: ^5.0.0
 ```
 
 > **Use `flutter pub`, not `dart pub`.** PhoenixDB is a Flutter FFI plugin, so

@@ -5,6 +5,43 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 5.0.0 - 2026-12-25
+
+### Upgrade notes
+
+- Rebuild native libraries for ABI 6 when updating Dart code. PhoenixDB 5
+  can read existing collection data and uses immutable embedding references
+  for new writes. Keep a pre-upgrade backup if you may need to reopen the
+  data with an older release.
+- Collection backup destinations must be absent or empty. Backups are
+  published as whole directories.
+- Development and release builds use Rust 1.101.0. Rust 1.89 remains supported
+  for consumers building the crate with an explicit minimum toolchain.
+
+### Fixed
+
+- Recovery preserves a WAL with interior corruption instead of silently
+  truncating later commits. Checkpoint failures are counted and retried
+  with backoff. The offline checker reports WAL corruption.
+- Collections publish the active embedding in the same transaction as
+  the document and its indexes. Vector graph snapshots are verified against
+  the records they cover.
+- Backup and restore hold the appropriate file leases. Compaction and restore
+  preserve the active database's commit and transaction clocks.
+- Failed SQL statements leave caller transactions unchanged. Native handles
+  own their transactions, release snapshots on close, and coordinate with
+  in-flight operations.
+- Change streams publish in commit order, report dropped changes as resets,
+  and bound work queued across isolates. Runtime statistics report the
+  effective shared durability settings.
+- Reverse collection paging and unordered SQL LIMIT scans stop at their
+  requested page. Preferences enumerate a single snapshot and respect their
+  allow-list.
+- RAG re-ingestion replaces the selected chunks in one collection transaction.
+  Cached chats scope reuse to the model, system instructions, and token budget.
+- Release validation checks the expected platform artifacts, actual exported
+  symbols, and the ABI version on runnable hosts.
+
 ## 4.1.1 - 2026-09-27
 
 ### Fixed
