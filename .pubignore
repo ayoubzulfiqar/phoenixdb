@@ -33,6 +33,9 @@ tool/
 # double the archive (4 MB -> 8 MB) for an image nothing in lib/ ever reads.
 assets/
 
+# Research references archived in Git for future development.
+papers/
+
 # Where the release workflow downloads per-target binaries before staging them
 # into native/ and android/. Publishing runs in that same checkout, so without
 # this the archive carries every library twice — once staged, once raw.
